@@ -222,10 +222,7 @@ final class CompanionModel: ObservableObject {
         self.remoteConfiguration = remoteConfiguration
         self.manuallyStopped = remoteConfiguration.enabled && remoteConfiguration.sharingStopped
         input = InputOutput(permission: controlAccess)
-        let observed = liveSession()
-        hostSession.locked = observed.screenLocked
-        hostSession.sessionInactive = !observed.onConsole
-        hostSession.screensAsleep = observed.displaysAsleep
+        hostSession.apply(liveSession())
         inputPermission = input.hasPermission
         timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.watchdog() }
@@ -274,7 +271,7 @@ final class CompanionModel: ObservableObject {
         manuallyStopped = false
         remoteHostingRequested = true
         if !remoteConfiguration.enabled { setLANAvailability(true) }
-        if persistentHostingRequested && !hostSessionAvailable {
+        if !requireAvailableHostSession(suspendActive: false) {
             // Paused exactly like a lock, so the display must not be kept awake behind it.
             keepAwake.release()
             status = Self.pausedUntilUnlockedStatus; return
@@ -388,6 +385,7 @@ final class CompanionModel: ObservableObject {
 
     // Internal so the behavior harness can exercise reconnect consent without opening a socket.
     func attach(_ connection: DeskConnection) {
+        guard requireAvailableHostSession() else { connection.cancel(); return }
         input.release(); controlEnabled = false
         keyboardReceipts.removeAll(); keyboardReceiptOrder.removeAll()
         peerSupportsKeyboardAcknowledgements = false
@@ -412,7 +410,10 @@ final class CompanionModel: ObservableObject {
         }
         connection.send(DeskMessage(kind: "displays", displays: displays))
         // Capture continues across remote disconnects; every capture teardown clears this cache.
-        for (id, jpeg) in latestFrames { connection.send(DeskMessage(kind: "frame", displayID: id, jpeg: jpeg)) }
+        for (id, jpeg) in latestFrames {
+            guard requireAvailableHostSession(), channel === connection else { connection.cancel(); return }
+            connection.send(DeskMessage(kind: "frame", displayID: id, jpeg: jpeg))
+        }
         captures.forEach { $0.requestKeyframe() }
         publishStatus("Connected securely. Enable input on this Mac if needed.")
 
@@ -421,6 +422,7 @@ final class CompanionModel: ObservableObject {
     func enableInput() {
         inputPermission = input.hasPermission
         guard connected, (ProcessInfo.processInfo.systemUptime - lastHeartbeat) < 1.5 else { status = "Connect the headset before enabling input."; return }
+        guard requireAvailableHostSession() else { return }
         // Told to the headset too: a heartbeat or Resume Control lands here, and without this the
         // wearer's last word was "Enable input on this Mac if needed."
         guard testMode || inputPermission else { publishStatus(HeadsetNotice.controlNeedsAccessibility); return }
@@ -556,6 +558,7 @@ final class CompanionModel: ObservableObject {
            let receipt = keyboardReceipts[id] {
             keyboardReply(receipt); return
         }
+        guard requireAvailableHostSession() else { keyboardReply("rejected"); return }
         inputCount += 1; lastInput = "\(message.action ?? "Input") · display \(id)"
         if testMode { keyboardReply("rejected") }
         else { keyboardReply(input.apply(message).rawValue) }
@@ -592,6 +595,7 @@ final class CompanionModel: ObservableObject {
         guard !appLaunchInFlight, now - lastAppLaunch >= 1 else {
             reply(false, "An app is already opening. Try again in a moment."); return
         }
+        guard requireAvailableHostSession() else { reply(false, Self.pausedUntilUnlockedStatus); return }
         lastAppLaunch = now; appLaunchInFlight = true
         let token = generation
         let launchToken = UUID()
@@ -599,7 +603,8 @@ final class CompanionModel: ObservableObject {
         dockAppLauncher.launch(id: id, target: target, canRoute: { [weak self, weak connection] in
             guard let self, let connection, self.channel === connection, self.generation == token,
                   self.connected, self.controlEnabled, !self.testMode,
-                  ProcessInfo.processInfo.systemUptime - self.lastHeartbeat < 1.5, self.input.hasPermission else { return false }
+                  ProcessInfo.processInfo.systemUptime - self.lastHeartbeat < 1.5, self.input.hasPermission,
+                  self.requireAvailableHostSession() else { return false }
             return target.map { self.displays.contains($0) && CGDisplayIsOnline($0.id) != 0 } ?? true
         }) { [weak self, weak connection] outcome in
             guard let self, self.generation == token, self.appLaunchToken == launchToken, let connection, self.channel === connection else { return }
@@ -693,6 +698,7 @@ final class CompanionModel: ObservableObject {
     /// repeat of the same image is still sent — it keeps the headset's freshness window open —
     /// but it does not redraw a thumbnail that would look exactly the same.
     func deliverImage(_ jpeg: Data, displayID id: UInt32) {
+        guard requireAvailableHostSession() else { return }
         if latestFrames[id] != jpeg {
             latestFrames[id] = jpeg
             stalePreviews.insert(id)
@@ -712,8 +718,9 @@ final class CompanionModel: ObservableObject {
         if !peerUsesVideo, peerSupportsVideo, !captures.isEmpty, captures.allSatisfy(\.isEncodingVideo) {
             peerUsesVideo = true; captures.forEach { $0.requestKeyframe() }
         }
-        guard peerUsesVideo, let channel else { return }
+        guard peerUsesVideo, channel != nil else { return }
         for (id, frame) in frames {
+            guard requireAvailableHostSession(), let channel else { return }
             guard videoSendRecovery.allows(id: id, isKeyframe: frame.isKeyframe) else {
                 framesDropped += 1; continue
             }
@@ -744,10 +751,11 @@ final class CompanionModel: ObservableObject {
         (captures + preparingCaptures).forEach { $0.disableVideo() }
         // Re-send the cached image immediately so the display is not left on its last video
         // frame until the next capture callback happens to arrive.
-        if let channel {
-            for (id, jpeg) in latestFrames where channel.send(DeskMessage(kind: "frame", displayID: id, jpeg: jpeg)) {
-                framesSent += 1
-            }
+        let cachedFrames = latestFrames
+        for (id, jpeg) in cachedFrames {
+            guard channel != nil else { break }
+            guard requireAvailableHostSession(), let channel else { return }
+            if channel.send(DeskMessage(kind: "frame", displayID: id, jpeg: jpeg)) { framesSent += 1 }
         }
         publishStatus(reason)
     }

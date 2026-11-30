@@ -330,6 +330,7 @@ func runRemoteAccessChecks(_ runner: CheckRunner) async {
         local.attach(unstarted())
         local.receiveSessionNotice(.locked)
         runner.expectEqual(local.lastHeadsetNotice, "The Mac locked, so sharing stopped.", "a one-session host does not promise to resume")
+        local.receiveSessionNotice(.unlocked)
         local.attach(unstarted())
         local.stop()
         runner.expectEqual(local.lastHeadsetNotice, HeadsetNotice.stopped, "and Stop Sharing says just that")

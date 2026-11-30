@@ -5,6 +5,11 @@ import Foundation
 
 @MainActor
 func runSecurityBoundaryChecks(_ runner: CheckRunner) async {
+    runner.expect(HostSessionObservation.combinedLockState(session: nil, console: false) == false, "unlocked console remains available when session key is absent")
+    runner.expect(HostSessionObservation.combinedLockState(session: false, console: true) == true, "console lock overrides stale session unlock")
+    runner.expect(HostSessionObservation.combinedLockState(session: true, console: false) == true, "session lock overrides stale console unlock")
+    runner.expect(HostSessionObservation.combinedLockState(session: nil, console: nil) == nil, "unavailable lock evidence stays unknown")
+
     await runner.check("Remote Stop intent survives preferences and a new model until deliberate resume") {
         let suite = "VisionDesk.SecurityChecks.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -84,6 +89,54 @@ func runSecurityBoundaryChecks(_ runner: CheckRunner) async {
             runner.expect(!host.controlEnabled, "nearby reconnect cannot inherit remote consent after either nearby Stop")
             host.stop()
         }
+    }
+
+    await runner.check("Fresh host-session checks close frame, input and app-launch sinks") {
+        let available = HostSessionObservation(onConsole: true, screenLocked: false, displaysAsleep: false)
+
+        var frameSession = available
+        let frameHost = CompanionModel(saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in },
+                                       inventory: { [syntheticDisplay(1)] }, liveSession: { frameSession })
+        frameHost.sharing = true
+        frameHost.attach(DeskConnection(endpoint: .hostPort(host: "127.0.0.1", port: 1), key: PairingKey.generate()))
+        let droppedBeforeLock = frameHost.framesDropped
+        frameSession = HostSessionObservation(onConsole: true, screenLocked: nil, displaysAsleep: false)
+        frameHost.deliverImage(syntheticJPEG(width: 16), displayID: 1)
+        runner.expectEqual(frameHost.framesDropped, droppedBeforeLock, "unknown lock state reaches no frame send attempt")
+        runner.expect(!frameHost.sharing && !frameHost.connected, "the frame gate tears down capture and its authenticated channel")
+
+        let displayID = CGMainDisplayID()
+        var inputSession = available
+        let inputHost = CompanionModel(saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in },
+                                       inventory: { [syntheticDisplay(displayID)] }, liveSession: { inputSession },
+                                       controlAccess: controlAccess(true))
+        inputHost.sharing = true
+        inputHost.testMode = true
+        inputHost.attach(DeskConnection(endpoint: .hostPort(host: "127.0.0.1", port: 1), key: PairingKey.generate()))
+        inputHost.receive(DeskMessage(kind: "heartbeat"))
+        inputHost.enableInput()
+        inputSession = HostSessionObservation(onConsole: false, screenLocked: false, displaysAsleep: false)
+        inputHost.receive(DeskMessage(kind: "input", displayID: displayID, x: 0.5, y: 0.5, action: "move"))
+        runner.expectEqual(inputHost.inputCount, 0, "off-console input is rejected before synthetic native dispatch")
+        runner.expect(!inputHost.controlEnabled && !inputHost.connected, "the input gate releases control and closes the channel")
+
+        let finder = URL(fileURLWithPath: "/System/Library/CoreServices/Finder.app")
+        var opens = 0
+        let launcher = DockAppLauncher(discover: { [finder] }, open: { _, finish in opens += 1; finish(123) })
+        guard let appID = launcher.catalog().first?.id else { runner.expect(false, "Finder fixture exists"); return }
+        var launchSession = available
+        let launchHost = CompanionModel(saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in },
+                                        inventory: { [syntheticDisplay(1)] }, liveSession: { launchSession },
+                                        controlAccess: controlAccess(true), dockAppLauncher: launcher)
+        launchHost.sharing = true
+        launchHost.attach(DeskConnection(endpoint: .hostPort(host: "127.0.0.1", port: 1), key: PairingKey.generate()))
+        launchHost.receive(DeskMessage(kind: "capabilities", videoCodec: "h264", dockLauncher: true))
+        launchHost.receive(DeskMessage(kind: "heartbeat"))
+        launchHost.controlEnabled = true
+        launchSession = HostSessionObservation(onConsole: true, screenLocked: false, displaysAsleep: true)
+        launchHost.receive(DeskMessage(kind: "launchApp", appID: appID, appRequestID: UUID().uuidString))
+        runner.expectEqual(opens, 0, "sleeping displays prevent NSWorkspace application launch")
+        runner.expect(!launchHost.connected && !launchHost.controlEnabled, "the launch gate tears down remote authority")
     }
 
     await runner.check("Generated event budget bounds maximum text bursts and always permits drag release") {

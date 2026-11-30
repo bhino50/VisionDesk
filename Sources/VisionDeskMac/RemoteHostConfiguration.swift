@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import IOKit
 
 /// Non-secret preferences. The pairing credential is stored separately in Keychain.
 struct RemoteHostConfiguration: Equatable {
@@ -148,25 +149,56 @@ struct RemoteRecoveryBackoff: Equatable {
 
 /// What macOS reports about the console session right now. Read directly, never cached.
 struct HostSessionObservation: Equatable {
+    private enum ScreenLockState: Equatable { case unlocked, locked, unknown }
+
     var onConsole: Bool
-    var screenLocked: Bool
+    private var screenLockState: ScreenLockState
     var displaysAsleep: Bool
 
-    /// The session is this Mac's to share: on the console, unlocked, and displays awake.
-    var isAvailable: Bool { onConsole && !screenLocked && !displaysAsleep }
+    /// Unknown is deliberately exposed as locked so every authorization consumer fails closed.
+    var screenLocked: Bool {
+        get { screenLockState != .unlocked }
+        set { screenLockState = newValue ? .locked : .unlocked }
+    }
+
+    init(onConsole: Bool, screenLocked: Bool?, displaysAsleep: Bool) {
+        self.onConsole = onConsole
+        screenLockState = screenLocked.map { $0 ? .locked : .unlocked } ?? .unknown
+        self.displaysAsleep = displaysAsleep
+    }
+
+    /// The session is this Mac's to share only when every live signal is affirmatively available.
+    var isAvailable: Bool { onConsole && screenLockState == .unlocked && !displaysAsleep }
 
     static func current() -> HostSessionObservation {
         let session = CGSessionCopyCurrentDictionary() as? [String: Any]
         return HostSessionObservation(
             onConsole: session?[kCGSessionOnConsoleKey as String] as? Bool == true,
-            screenLocked: session?["CGSSessionScreenIsLocked"] as? Bool ?? false,
+            screenLocked: combinedLockState(session: session?["CGSSessionScreenIsLocked"] as? Bool, console: consoleLockState()),
             displaysAsleep: CGDisplayIsAsleep(CGMainDisplayID()) != 0
         )
     }
+    // The session dictionary may omit its lock key on an unlocked Mac.
+    // Any affirmative lock wins. Missing evidence from both sources denies sharing.
+    static func combinedLockState(session: Bool?, console: Bool?) -> Bool? {
+        if session == true || console == true { return true }
+        return session ?? console
+    }
+
+    private static func consoleLockState() -> Bool? {
+        let entry = IORegistryGetRootEntry(kIOMainPortDefault)
+        guard entry != 0 else { return nil }
+        defer { IOObjectRelease(entry) }
+        guard let flag = IORegistryEntryCreateCFProperty(
+            entry, "IOConsoleLocked" as CFString, kCFAllocatorDefault, 0
+        )?.takeRetainedValue(), CFGetTypeID(flag) == CFBooleanGetTypeID() else { return nil }
+        return flag as? Bool
+    }
+
 }
 
 /// A session notification, reduced to what it means for remote sharing.
-enum HostSessionNotice: CaseIterable {
+enum HostSessionNotice: CaseIterable, Hashable {
     case locked, unlocked, willSleep, didWake, screensSlept, screensWoke, sessionResigned, sessionActivated
 
     /// A lock, a system or display sleep and a session switch pause sharing; their answers resume it.
@@ -178,57 +210,42 @@ enum HostSessionNotice: CaseIterable {
     }
 }
 
-/// Session conditions learned from notifications, each of which pauses remote sharing.
+/// Session conditions learned from notifications and unavailable live observations.
 ///
-/// Notifications remain the fast path, but a missed one used to strand an unattended host:
-/// nothing checked again, so sharing stayed paused until someone came to the Mac. When the host
-/// is idle but should be sharing, these flags are reconciled against a live observation.
-///
-/// A notice outranks that observation for `noticeGraceSeconds` of awake time. macOS can post a
-/// lock, sleep or session notice before the session dictionary or display state reports it, and
-/// reconciling at once would read the old state, clear the pause and restart sharing — with
-/// granted control, onto the lock screen. Inside the window a live reading may add a pause but
-/// never clear one; after it, a notice nothing has answered is presumed lost. `systemUptime` does
-/// not advance while the Mac sleeps, so the window is always awake time. A sleep notice has no
-/// live counterpart and is simply dropped once the window has passed.
+/// An unavailable condition is latched until its corresponding affirmative notification arrives.
+/// A stale or unknown live reading may therefore pause sharing, but can never clear a pause and
+/// silently restore pixels or control after the owner leaves the console session.
 struct HostSessionFlags: Equatable {
-    static let noticeGraceSeconds: TimeInterval = 30
-
+    private var confirming: Set<HostSessionNotice> = []
     var locked = false
     var sessionInactive = false
     var screensAsleep = false
-    /// Awake uptime at the last `willSleepNotification` that no wake notice has answered.
-    var sleepNoticeUptime: TimeInterval?
-    /// Awake uptime of the most recent notice that paused sharing.
-    var pauseNoticeUptime: TimeInterval?
-
-    var sleeping: Bool { sleepNoticeUptime != nil }
+    var sleeping = false
     var blocksResume: Bool { locked || sleeping || sessionInactive || screensAsleep }
 
-    mutating func apply(_ notice: HostSessionNotice, at uptime: TimeInterval) {
+    mutating func apply(_ notice: HostSessionNotice, at _: TimeInterval) {
         switch notice {
-        case .locked: locked = true
-        case .unlocked: locked = false
-        case .willSleep: sleepNoticeUptime = uptime
-        case .didWake: sleepNoticeUptime = nil
-        case .screensSlept: screensAsleep = true
-        case .screensWoke: screensAsleep = false
-        case .sessionResigned: sessionInactive = true
-        case .sessionActivated: sessionInactive = false
+        case .locked: confirming.remove(.unlocked); locked = true
+        case .unlocked: confirming.insert(.unlocked); locked = false
+        case .willSleep: sleeping = true
+        case .didWake: sleeping = false
+        case .screensSlept: confirming.remove(.screensWoke); screensAsleep = true
+        case .screensWoke: confirming.insert(.screensWoke); screensAsleep = false
+        case .sessionResigned: confirming.remove(.sessionActivated); sessionInactive = true
+        case .sessionActivated: confirming.insert(.sessionActivated); sessionInactive = false
         }
-        if notice.pausesSharing { pauseNoticeUptime = uptime }
     }
 
-    func reconciled(with live: HostSessionObservation, at uptime: TimeInterval) -> HostSessionFlags {
-        var result = self
-        let noticesSettled = pauseNoticeUptime.map { uptime - $0 >= Self.noticeGraceSeconds } ?? true
-        result.locked = live.screenLocked || (locked && !noticesSettled)
-        result.sessionInactive = !live.onConsole || (sessionInactive && !noticesSettled)
-        result.screensAsleep = live.displaysAsleep || (screensAsleep && !noticesSettled)
-        if let notice = sleepNoticeUptime, uptime - notice >= Self.noticeGraceSeconds {
-            result.sleepNoticeUptime = nil
-        }
-        return result
+    /// Live state can revoke availability but cannot manufacture an affirmative resume signal.
+    mutating func apply(_ live: HostSessionObservation) {
+        // A recovery notice can precede the corresponding OS value change.
+        // Keep its permission to clear only that latch, consuming it on confirmation.
+        if !live.screenLocked && confirming.remove(.unlocked) != nil { locked = false }
+        if live.onConsole && confirming.remove(.sessionActivated) != nil { sessionInactive = false }
+        if !live.displaysAsleep && confirming.remove(.screensWoke) != nil { screensAsleep = false }
+        locked = locked || live.screenLocked
+        sessionInactive = sessionInactive || !live.onConsole
+        screensAsleep = screensAsleep || live.displaysAsleep
     }
 }
 

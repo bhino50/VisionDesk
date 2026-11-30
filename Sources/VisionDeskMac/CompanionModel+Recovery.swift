@@ -66,22 +66,19 @@ extension CompanionModel {
         status = Self.pausedStatus
     }
 
-    /// Restarts an unattended remote host that is idle but should be sharing.
+    /// Verifies unattended hosting and restarts an available idle host that should be sharing.
     ///
-    /// Notifications stay the fast path. This is the backstop for one that never arrived — an
-    /// unlock seen before the session reported it, a lost wake notice — which used to leave
-    /// sharing paused until someone came to the Mac. It never overrides the owner: a manual stop,
-    /// a terminal failure, a restart already scheduled, or remote hosting never having been
-    /// started all leave it alone, and the live session must report this Mac on the console and
-    /// unlocked with its displays awake before anything is scheduled. Its first look after a
-    /// pause comes a full interval later (`suspendRemote`), and a pause notice outranks the live
-    /// session for its grace window (`HostSessionFlags`), because macOS can lag the notice.
+    /// Notifications stay the fast path. This periodically verifies active and idle unattended
+    /// hosting against a live observation, so a missed lock or session-switch notice still tears
+    /// down capture and control. An unavailable observation is latched until the corresponding
+    /// affirmative notification arrives; a stale reading can never resume sharing by itself.
     func selfHealRemoteHosting(now: TimeInterval? = nil) {
         let now = now ?? uptime()
-        guard persistentHostingRequested, remoteHostingRequested, !manuallyStopped, !sharing, !busy,
-              resumeTask == nil, now - lastSelfHealUptime >= Self.selfHealInterval else { return }
+        guard persistentHostingRequested, remoteHostingRequested, !manuallyStopped,
+              now - lastSelfHealUptime >= Self.selfHealInterval else { return }
         lastSelfHealUptime = now
-        hostSession = hostSession.reconciled(with: liveSession(), at: now)
+        guard requireAvailableHostSession(at: now) else { return }
+        guard !sharing, !busy, resumeTask == nil else { return }
         resumeRemote()
     }
 
@@ -93,23 +90,38 @@ extension CompanionModel {
         if notice.pausesSharing { suspendRemote(at: now, by: notice) } else { resumeRemote() }
     }
 
-    func suspendRemote(at now: TimeInterval, by notice: HostSessionNotice) {
+    func suspendRemote(at now: TimeInterval, by notice: HostSessionNotice? = nil) {
         remoteSuspended = true
         // A pending restart would only find the session paused; the wake or unlock reschedules it.
         resumeTask?.cancel(); resumeTask = nil
         // Suspension is not a failure, so the resume that follows it should be prompt.
         backoff.reset()
-        // The backstop is for a notice that never arrives, so its first look comes a full interval
-        // after the pause, never on the next watchdog tick while macOS may still lag the notice.
+        // Wait a full interval before the backstop considers any later resume; an affirmative
+        // notification may still resume promptly through `receiveSessionNotice`.
         lastSelfHealUptime = now
-        stop(manual: false, headsetNotice: HeadsetNotice.paused(by: notice, resumes: persistentHostingRequested))
+        let headsetNotice = notice.map { HeadsetNotice.paused(by: $0, resumes: persistentHostingRequested) } ?? Self.pausedStatus
+        stop(manual: false, headsetNotice: headsetNotice)
         if persistentHostingRequested { status = Self.pausedStatus }
+    }
+
+    /// The shared authorization boundary for capture, input, app launch, attach and recovery.
+    /// Every call reads live state; any unavailable or unknown signal is latched and tears down an
+    /// active session before the caller can reach its sensitive sink.
+    @discardableResult
+    func requireAvailableHostSession(at now: TimeInterval? = nil, suspendActive: Bool = true) -> Bool {
+        let now = now ?? uptime()
+        hostSession.apply(liveSession())
+        guard !hostSession.blocksResume else {
+            if suspendActive, sharing || busy || connected { suspendRemote(at: now) }
+            return false
+        }
+        return true
     }
 
     /// Schedules an automatic start and returns its delay, or nil when nothing was scheduled.
     @discardableResult
     func resumeRemote() -> Int? {
-        guard !hostSession.blocksResume, hostSessionAvailable else { return nil }
+        guard requireAvailableHostSession() else { return nil }
         remoteSuspended = false
         guard persistentHostingRequested, !manuallyStopped else { return nil }
         // Wait without retrying capture when none of the selected physical screens
@@ -132,7 +144,6 @@ extension CompanionModel {
         return delay
     }
 
-    var hostSessionAvailable: Bool { liveSession().isAvailable }
     var arrangementSupported: Bool {
         let inventory = inventoryProvider()
         let selection = resolveDisplaySelection?(inventory) ?? selectedDisplayIDs

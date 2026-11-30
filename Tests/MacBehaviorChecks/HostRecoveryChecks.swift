@@ -226,7 +226,7 @@ func runHostRecoveryChecks(_ runner: CheckRunner) async {
         runner.expect(!recorder.hold.isHeld, "the owner's stop releases the hold")
     }
 
-    await runner.check("A missed session notification no longer strands an unattended host") {
+    await runner.check("A missed resume notification cannot reopen an unattended host") {
         var observed = available
         var loads = 0
         let gate = PreparationGate()
@@ -239,20 +239,24 @@ func runHostRecoveryChecks(_ runner: CheckRunner) async {
         NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
         await drainMainActor(rounds: 2)
         gate.release()
-        // The matching sessionDidBecomeActiveNotification never arrives.
+        // Neither affirmative resume notification has arrived.
         try? await Task.sleep(nanoseconds: 1_400_000_000)
         runner.expectEqual(loads, 1, "while macOS reports the Mac locked, the backstop resumes nothing")
         observed.screenLocked = false
         model.selfHealRemoteHosting(now: ProcessInfo.processInfo.systemUptime + 100)
+        runner.expectEqual(loads, 1, "a live unlocked reading cannot clear latched lock and session pauses")
+        runner.expect(!model.restartPending, "missing affirmative notifications keep the host paused")
+        model.receiveSessionNotice(.unlocked)
+        model.receiveSessionNotice(.sessionActivated)
         await waitUntil(seconds: 3) { loads >= 2 }
-        runner.expect(loads >= 2, "once the live session is available the host resumes on its own")
+        runner.expect(loads >= 2, "matching resume notifications restore ordinary unattended hosting")
         model.stop()
         model.selfHealRemoteHosting(now: ProcessInfo.processInfo.systemUptime + 200)
         try? await Task.sleep(nanoseconds: 1_300_000_000)
         runner.expect(!model.busy && !model.restartPending, "a manual stop is never overridden")
     }
 
-    await runner.check("An unanswered sleep notice expires only after enough awake time") {
+    await runner.check("An unanswered sleep notice remains fail closed") {
         var loads = 0
         let gate = PreparationGate()
         let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, remoteConfiguration: checkRemoteConfiguration, localAddresses: checkLocalAddresses, loadRemoteKey: { loads += 1; return key },
@@ -266,49 +270,59 @@ func runHostRecoveryChecks(_ runner: CheckRunner) async {
         gate.release()
         try? await Task.sleep(nanoseconds: 1_400_000_000)
         runner.expectEqual(loads, 1, "a recent sleep notice still pauses sharing")
-        model.selfHealRemoteHosting(now: notice + HostSessionFlags.noticeGraceSeconds + 20)
+        model.selfHealRemoteHosting(now: notice + CompanionModel.selfHealInterval + 20)
+        runner.expectEqual(loads, 1, "elapsed awake time cannot reinterpret sleep as wake")
+        runner.expect(!model.restartPending, "an unanswered sleep notice keeps the host paused")
+        model.receiveSessionNotice(.didWake)
         await waitUntil(seconds: 3) { loads >= 2 }
-        runner.expect(loads >= 2, "a sleep notice unanswered for that much awake time no longer blocks sharing")
+        runner.expect(loads >= 2, "an affirmative wake restores ordinary unattended hosting")
         model.stop()
     }
 
-    await runner.check("Session flags reconcile lock, console and display state against macOS") {
-        var flags = HostSessionFlags(locked: true, sessionInactive: true, screensAsleep: true, sleepNoticeUptime: 100)
-        let live = HostSessionObservation(onConsole: true, screenLocked: false, displaysAsleep: false)
-        let early = flags.reconciled(with: live, at: 100 + HostSessionFlags.noticeGraceSeconds - 1)
-        runner.expect(!early.locked && !early.sessionInactive && !early.screensAsleep, "live state replaces flags no pause notice set")
-        runner.expect(early.sleeping && early.blocksResume, "a recent sleep notice still blocks")
-        let late = flags.reconciled(with: live, at: 100 + HostSessionFlags.noticeGraceSeconds)
-        runner.expect(!late.sleeping && !late.blocksResume, "an expired sleep notice no longer blocks")
-        flags.sleepNoticeUptime = nil
-        let locked = flags.reconciled(with: HostSessionObservation(onConsole: false, screenLocked: true, displaysAsleep: true), at: 0)
-        runner.expect(locked.locked && locked.sessionInactive && locked.screensAsleep, "a live lock, switch-out or sleeping display blocks")
+    await runner.check("Session flags latch unknown, lock, console and display unavailability") {
+        let unknown = HostSessionObservation(onConsole: true, screenLocked: nil, displaysAsleep: false)
+        runner.expect(!unknown.isAvailable && unknown.screenLocked, "a missing lock value is unavailable rather than unlocked")
+        var flags = HostSessionFlags()
+        flags.apply(unknown)
+        runner.expect(flags.locked && flags.blocksResume, "an unknown lock observation latches the pause")
+        flags.apply(HostSessionObservation(onConsole: true, screenLocked: false, displaysAsleep: false))
+        runner.expect(flags.locked, "a later unlocked reading cannot silently clear the latch")
+        flags.apply(.unlocked, at: 100)
+        runner.expect(!flags.blocksResume, "an affirmative unlock clears the lock latch")
+        flags.apply(HostSessionObservation(onConsole: false, screenLocked: true, displaysAsleep: true))
+        runner.expect(flags.locked && flags.sessionInactive && flags.screensAsleep, "every unavailable live signal blocks")
     }
 
-    await runner.check("A pause notice outranks the live session only for its grace window") {
+    await runner.check("An unlock notice can precede the affirmative live reading") {
+        var flags = HostSessionFlags()
+        flags.apply(.locked, at: 1)
+        flags.apply(.unlocked, at: 2)
+        flags.apply(HostSessionObservation(onConsole: true, screenLocked: true, displaysAsleep: false))
+        runner.expect(flags.blocksResume, "access stays paused while the lock is still reported")
+        flags.apply(HostSessionObservation(onConsole: true, screenLocked: false, displaysAsleep: false))
+        runner.expect(!flags.blocksResume, "the matching live confirmation permits recovery")
+        flags.apply(.locked, at: 3)
+        flags.apply(HostSessionObservation(onConsole: true, screenLocked: false, displaysAsleep: false))
+        runner.expect(flags.blocksResume, "a later lock requires its own unlock notice")
+    }
+
+    await runner.check("Pause notices require their affirmative counterpart") {
         let awake = HostSessionObservation(onConsole: true, screenLocked: false, displaysAsleep: false)
-        let grace = HostSessionFlags.noticeGraceSeconds
-        for notice in HostSessionNotice.allCases where notice.pausesSharing {
+        let pairs: [(HostSessionNotice, HostSessionNotice)] = [(.locked, .unlocked), (.willSleep, .didWake),
+                                                               (.screensSlept, .screensWoke), (.sessionResigned, .sessionActivated)]
+        for (notice, answer) in pairs {
             var flags = HostSessionFlags()
             flags.apply(notice, at: 100)
             runner.expect(flags.blocksResume, "\(notice) pauses sharing")
-            runner.expect(flags.reconciled(with: awake, at: 100 + grace - 1).blocksResume,
-                          "\(notice) still blocks while macOS may not report it yet")
-            runner.expect(!flags.reconciled(with: awake, at: 100 + grace).blocksResume,
-                          "past the window an unanswered \(notice) is presumed lost")
-        }
-        let answers: [(HostSessionNotice, HostSessionNotice)] = [(.locked, .unlocked), (.willSleep, .didWake),
-                                                                 (.screensSlept, .screensWoke), (.sessionResigned, .sessionActivated)]
-        for (pause, answer) in answers {
-            var flags = HostSessionFlags()
-            flags.apply(pause, at: 100)
+            flags.apply(awake)
+            runner.expect(flags.blocksResume, "an available reading cannot expire \(notice)")
             flags.apply(answer, at: 101)
-            runner.expect(!flags.blocksResume, "\(answer) answers \(pause) without waiting for the window")
+            runner.expect(!flags.blocksResume, "\(answer) affirmatively answers \(notice)")
         }
         var paused = HostSessionFlags()
         paused.apply(.screensSlept, at: 100)
-        let liveLock = paused.reconciled(with: HostSessionObservation(onConsole: true, screenLocked: true, displaysAsleep: false), at: 101)
-        runner.expect(liveLock.locked, "inside the window a live lock is still honored at once")
+        paused.apply(HostSessionObservation(onConsole: true, screenLocked: true, displaysAsleep: false))
+        runner.expect(paused.locked, "a live lock is honored alongside another pause")
     }
 
     await runner.check("A lock notice outranks a live session that has not reported the lock yet") {
@@ -333,7 +347,7 @@ func runHostRecoveryChecks(_ runner: CheckRunner) async {
         clock.advance(by: CompanionModel.selfHealInterval)
         model.selfHealRemoteHosting()
         runner.expect(liveReads > readsAtLock, "it looks once a full interval has passed")
-        runner.expect(!model.restartPending, "inside the grace window the notice outranks a live session still reporting unlocked")
+        runner.expect(!model.restartPending, "the notice outranks a live session still reporting unlocked")
         // A restart scheduled by mistake would fire within a second; nothing may reach start().
         try? await Task.sleep(nanoseconds: 1_300_000_000)
         runner.expectEqual(loads, 1, "nothing starts on the locked Mac")
@@ -345,10 +359,34 @@ func runHostRecoveryChecks(_ runner: CheckRunner) async {
         observed.screenLocked = false
         clock.advance(by: CompanionModel.selfHealInterval + 1)
         model.selfHealRemoteHosting()
-        runner.expect(model.restartPending, "past the grace window a lost unlock notice is still recovered")
+        runner.expect(!model.restartPending, "a live false value cannot expire the affirmative lock notice")
+        model.receiveSessionNotice(.unlocked)
+        runner.expect(model.restartPending, "an affirmative unlock resumes the authorized host")
         await waitUntil(seconds: 3) { loads >= 2 }
-        runner.expect(loads >= 2, "and the host starts again on its own")
+        runner.expect(loads >= 2, "ordinary hosting starts again after the unlock")
         model.stop()
+    }
+
+    await runner.check("Active sharing reconciles a missed unavailable-session notice") {
+        let clock = ManualClock()
+        var observed = available
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in },
+                                   remoteConfiguration: checkRemoteConfiguration, saveRemoteConfiguration: { _ in },
+                                   inventory: { [syntheticDisplay(1)] }, liveSession: { observed },
+                                   keepAwake: KeepAwakeRecorder().hold, uptime: { clock.now })
+        model.remoteHostingRequested = true
+        model.sharing = true
+        model.testMode = true
+        model.attach(DeskConnection(endpoint: .hostPort(host: "127.0.0.1", port: 1), key: key))
+        model.receive(DeskMessage(kind: "heartbeat"))
+        model.enableInput()
+        runner.expect(model.connected && model.controlEnabled, "the available session keeps normal authenticated control")
+        observed = HostSessionObservation(onConsole: true, screenLocked: nil, displaysAsleep: false)
+        clock.advance(by: CompanionModel.selfHealInterval)
+        model.selfHealRemoteHosting()
+        runner.expect(!model.sharing && !model.connected && !model.controlEnabled,
+                      "the active-session backstop tears down capture, channel and input on unknown lock state")
+        runner.expect(model.hostSession.locked && !model.restartPending, "unknown state remains latched instead of restarting")
     }
 
     await runner.check("Recovery backoff doubles to its ceiling and only a stable session starts it over") {

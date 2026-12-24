@@ -77,9 +77,11 @@ final class SceneHandoffTests: XCTestCase {
         XCTAssertTrue(session.model.isLinked, "Presenting Keyboard must not take the last window out of the session.")
         XCTAssertTrue(session.model.hasActiveWindow, "The native presenter must remain active while its sheet is open.")
         XCTAssertTrue(session.model.ownsKeyboard(target))
-        XCTAssertTrue(receiver.isEditable)
         XCTAssertEqual(session.mac.sessionCount, 1, "A transparent reconnect must not hide a lifecycle disconnect.")
         XCTAssertNotEqual(session.model.connectionMessage, "Connect again when you are ready.")
+        // Presenting a sheet can stall a slow machine past the picture's expiry. Typing must come
+        // back with the next frame, and nothing can expire between this check and the insertion.
+        try await Loopback.waitUntil { receiver.isEditable && session.model.canControl(displayID: 1) }
         receiver.insertText("native-sheet-receipt")
         try await Loopback.waitUntil {
             session.mac.received.contains { $0.keyboardRequestID != nil && $0.text == "native-sheet-receipt" }

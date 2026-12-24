@@ -82,7 +82,17 @@ final class HardwareKeyboardHostingTests: XCTestCase {
         window.rootViewController = controller
         let otherWindow = UIWindow(windowScene: scene)
         otherWindow.rootViewController = UIViewController()
+        // A Mac keeps sending pictures. Hardware typing ends on purpose once the last one expires,
+        // which a single frame does while a slow machine renders the window.
+        let freshFrames = Task { @MainActor in
+            while !Task.isCancelled && session.model.isLinked {
+                _ = session.mac.sendFrame(session.frame, displayID: 1)
+                do { try await Task.sleep(for: .milliseconds(300)) }
+                catch { return }
+            }
+        }
         defer {
+            freshFrames.cancel()
             session.model.disconnect()
             otherWindow.isHidden = true
             window.isHidden = true
@@ -91,6 +101,7 @@ final class HardwareKeyboardHostingTests: XCTestCase {
         window.makeKeyAndVisible()
         for _ in 0..<12 { await Task.yield(); controller.view.layoutIfNeeded() }
         XCTAssertNil(session.model.keyboardPresentationTarget, "Rendering does not claim keyboard focus.")
+        try await Loopback.waitUntil { session.model.canControl(displayID: 1) }
         session.model.selectHardwareKeyboard(displayID: 1)
         let target = try XCTUnwrap(session.model.keyboardPresentationTarget)
         XCTAssertTrue(target.usesHardwareKeyboard)
@@ -104,13 +115,7 @@ final class HardwareKeyboardHostingTests: XCTestCase {
         XCTAssertNotNil(receiver.inputView, "The physical receiver suppresses the software keyboard.")
         XCTAssertFalse(receiver.point(inside: .zero, with: nil),
                        "The collapsed physical receiver must not intercept screen input.")
-        let capture = UIGraphicsImageRenderer(bounds: controller.view.bounds).image { _ in
-            _ = controller.view.drawHierarchy(in: controller.view.bounds, afterScreenUpdates: true)
-        }
-        let attachment = XCTAttachment(image: capture)
-        attachment.name = "physical-keyboard-production-display"
-        attachment.lifetime = .keepAlways
-        add(attachment)
+        try await Loopback.waitUntil { receiver.isEditable && session.model.canControl(displayID: 1) }
         receiver.insertText("PHYSICAL-HOSTED-🙂")
         try await Loopback.waitUntil { session.mac.received.contains { $0.text == "PHYSICAL-HOSTED-🙂" } }
         try await Loopback.waitUntil { session.model.keyboardPendingCount == 0 }
@@ -132,6 +137,15 @@ final class HardwareKeyboardHostingTests: XCTestCase {
         window.makeKey()
         for _ in 0..<12 { await Task.yield(); controller.view.layoutIfNeeded() }
         XCTAssertNil(session.model.keyboardPresentationTarget, "Returning to a window cannot replay keyboard ownership.")
+
+        // Rendering a capture blocks the main thread, so it comes after every timed check.
+        let capture = UIGraphicsImageRenderer(bounds: controller.view.bounds).image { _ in
+            _ = controller.view.drawHierarchy(in: controller.view.bounds, afterScreenUpdates: true)
+        }
+        let attachment = XCTAttachment(image: capture)
+        attachment.name = "physical-keyboard-production-display"
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     private func receivers(in view: UIView) -> [RemoteKeyboardTextView] {

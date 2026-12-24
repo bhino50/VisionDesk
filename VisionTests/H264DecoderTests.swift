@@ -941,9 +941,10 @@ final class DisplayStreamVideoTests: XCTestCase {
         XCTAssertEqual(requests, 0, "a keyframe must supersede queued frames instead of overflowing")
 
         gate.release()
-        await wait(for: "queued keyframe decode") { stream.isFresh() }
+        // The first frame alone can make the stream fresh before the keyframe's decode begins.
+        await wait(for: "queued keyframe decode") { gate.snapshot.count >= 2 && stream.isFresh() }
         XCTAssertEqual(requests, 0)
-        XCTAssertEqual(gate.snapshot, ["video", "video"])
+        XCTAssertEqual(gate.snapshot, ["video", "video"], "every superseded frame is skipped")
         stream.clear()
         await wait(for: "decoder retirement") { gate.snapshot.contains("retire") }
     }

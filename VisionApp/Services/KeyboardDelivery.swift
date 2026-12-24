@@ -11,6 +11,8 @@ final class KeyboardDelivery {
     var onAccepted: () -> Void = {}
     var onPendingChanged: (Int) -> Void = { _ in }
     private(set) var isSupported = false
+    private(set) var supportsExtendedKeys = false
+    private(set) var supportsSystemShortcutKeys = false
     private(set) var pendingCount = 0
     private var queue: [DeskMessage] = []
     private var inFlight: DeskMessage?
@@ -23,6 +25,8 @@ final class KeyboardDelivery {
     static let maximumOperations = 256
 
     func enable() { isSupported = true }
+    func enableExtendedKeys() { supportsExtendedKeys = true }
+    func enableSystemShortcutKeys() { supportsSystemShortcutKeys = true }
 
     @discardableResult
     func enqueueText(_ text: String, displayID: UInt32) -> Bool {
@@ -72,6 +76,14 @@ final class KeyboardDelivery {
 
     @discardableResult
     func enqueueKey(_ key: String, displayID: UInt32) -> Bool {
+        guard !DeskMessage.extendedKeys.contains(key) || supportsExtendedKeys else {
+            onFailure("Update the Mac companion to use this keyboard shortcut.")
+            return false
+        }
+        guard !DeskMessage.systemKeys.contains(key) || supportsSystemShortcutKeys else {
+            onFailure("Update the Mac companion to use this keyboard shortcut.")
+            return false
+        }
         let message = DeskMessage(kind: "input", displayID: displayID, action: "key", text: key)
         guard message.isValid else { return false }
         return enqueue([message], displayID: displayID)
@@ -81,7 +93,7 @@ final class KeyboardDelivery {
         guard isSupported else {
             onFailure("Update the Mac companion to use reliable keyboard input."); return false
         }
-        guard canControl(displayID) else { cancel(); return false }
+        guard canControl(displayID) else { cancel(displayID: displayID); return false }
         if let target, target != displayID { cancel() }
         let old = queue + (inFlight.map { [$0] } ?? [])
         guard old.count + messages.count <= Self.maximumOperations,
@@ -133,14 +145,17 @@ final class KeyboardDelivery {
     }
 
     func cancel(endSession: Bool = false) {
-        let hadPending = pendingCount > 0
+        if endSession { isSupported = false; supportsExtendedKeys = false; supportsSystemShortcutKeys = false }
+        guard pendingCount > 0 else {
+            target = nil
+            return
+        }
         generation = UUID()
         timeout?.cancel(); timeout = nil
         retry?.cancel(); retry = nil
         queue.removeAll(); inFlight = nil; target = nil; busyCount = 0
         updateCount()
-        if endSession { isSupported = false }
-        if hadPending { onFailure("Keyboard input stopped after the destination changed. Check the Mac before continuing.") }
+        onFailure("Keyboard input stopped after the destination changed. Check the Mac before continuing.")
     }
 
     private func pump() {

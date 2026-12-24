@@ -115,12 +115,17 @@ extension SessionCopy {
         case "Looking for Macs ready to pair.", "Looking for nearby Macs…", "Discovery stopped.":
             return DiscoveryGuidance(
                 title: "Looking for your Mac",
-                detail: "Start sharing in VisionDesk on your Mac, and keep both devices on the same network. If the Mac is in VPN / address mode, choose Connect by Address here, or Use Same-Network Connection on the Mac.",
+                detail: "Start sharing in VisionDesk on your Mac and use the same network. For a VPN, choose Connect by Address.",
                 needsAttention: false)
         case "Discovery was interrupted. Searching again shortly.":
             return DiscoveryGuidance(
                 title: "Looking for your Mac",
                 detail: "The search was interrupted and starts again by itself in a moment.",
+                needsAttention: false)
+        case "Waiting for a local network. Connect both devices to the same network. Discovery will resume automatically.":
+            return DiscoveryGuidance(
+                title: "Waiting for a network",
+                detail: "Connect both devices to the same network. VisionDesk will resume the search automatically.",
                 needsAttention: false)
         case "Waiting for access to the local network.":
             return DiscoveryGuidance(

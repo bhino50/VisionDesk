@@ -16,15 +16,25 @@ final class ConnectionDiagnosticsTests: XCTestCase {
             hasDisplays: false, retryExhausted: true, isRetrying: false)
         XCTAssertTrue(silent.contains("awake and on the network"))
         XCTAssertFalse(silent.contains("Screen Recording"))
+        let oneTime = ConnectionDiagnostics.recoveryAdvice(isLinked: true, isResponsive: false,
+            hasDisplays: true, retryExhausted: false, isRetrying: false, canReconnect: false)
+        XCTAssertFalse(oneTime.contains("Reconnect"))
+        XCTAssertTrue(oneTime.contains("pair again"))
         let missing = ConnectionDiagnostics.recoveryAdvice(isLinked: true, isResponsive: true,
             hasDisplays: false, retryExhausted: false, isRetrying: false)
         XCTAssertTrue(missing.contains("Screen Recording"))
         let exhausted = ConnectionDiagnostics.recoveryAdvice(isLinked: false, isResponsive: true,
             hasDisplays: false, retryExhausted: true, isRetrying: false)
         XCTAssertTrue(exhausted.contains("Automatic attempts have finished"))
+        let retrying = ConnectionDiagnostics.recoveryAdvice(isLinked: false, isResponsive: true,
+            hasDisplays: false, retryExhausted: false, isRetrying: true)
+        XCTAssertEqual(retrying, "Keep VisionDesk open while it connects to your Mac.")
+        XCTAssertFalse(retrying.localizedCaseInsensitiveContains("saved"))
         let viewing = ConnectionDiagnostics.recoveryAdvice(isLinked: true, isResponsive: true,
             hasDisplays: true, retryExhausted: false, isRetrying: false)
         XCTAssertTrue(viewing.contains("When control is enabled"))
-        XCTAssertTrue(viewing.contains("For viewing only, choose Request Control"))
+        XCTAssertTrue(viewing.contains("To control your Mac, choose Request Control"))
+        XCTAssertFalse(viewing.contains("For viewing only, choose Request Control"),
+                       "Viewing-only guidance must not tell the wearer to enable input.")
     }
 }

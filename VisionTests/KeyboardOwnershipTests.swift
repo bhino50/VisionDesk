@@ -8,6 +8,99 @@ import XCTest
 /// No receiver is attached to a window, so these lifecycle tests never raise a keyboard.
 @MainActor
 final class KeyboardOwnershipTests: XCTestCase {
+    func testReplacingSameDisplayKeyboardRejectsOldSheetInputAndCancellation() async throws {
+        let session = try await preparedSession()
+        defer { session.close() }
+        let first = try XCTUnwrap(session.model.openKeyboard(displayID: 1))
+        let oldReceiver = makeReceiver(model: session.model, target: first)
+        defer { oldReceiver.endInputSession() }
+        let replacement = try XCTUnwrap(session.model.openKeyboard(displayID: 1))
+        let currentReceiver = makeReceiver(model: session.model, target: replacement)
+        defer { currentReceiver.endInputSession() }
+        XCTAssertNotEqual(first.id, replacement.id)
+        _ = try await holdTyping(currentReceiver, session: session)
+        let pending = session.model.keyboardPendingCount
+        XCTAssertGreaterThan(pending, 1)
+        // UIKit can deliver one last event or dismantle an old receiver before SwiftUI has
+        // applied the new ownership state. Its callbacks still carry the old token.
+        oldReceiver.insertText("obsolete sheet")
+        oldReceiver.sendRemoteKey("return")
+        oldReceiver.endInputSession()
+        session.model.closeKeyboard(first)
+        XCTAssertFalse(session.model.sendKeyboardText("obsolete sheet", target: first))
+        session.model.sendKeyboardKey("return", target: first)
+        XCTAssertEqual(session.model.keyboardPresentationTarget, replacement)
+        XCTAssertEqual(session.model.keyboardPendingCount, pending,
+                       "An old sheet on the same screen must not cancel the replacement's queue.")
+        session.model.closeKeyboard(replacement)
+        XCTAssertEqual(session.model.keyboardPendingCount, 0)
+        XCTAssertNil(session.model.keyboardPresentationTarget)
+    }
+
+    func testChangingKeyboardDestinationCancelsQueuedTextAndIgnoresOldReceipt() async throws {
+        let session = try await preparedSession()
+        defer { session.close() }
+        let first = try XCTUnwrap(session.model.openKeyboard(displayID: 1))
+        session.mac.keyboardAcknowledgements = false
+        XCTAssertTrue(session.model.sendKeyboardText(Self.edit, target: first))
+        try await Loopback.waitUntil { session.mac.received.contains { $0.keyboardRequestID != nil } }
+        let receipt = try XCTUnwrap(session.mac.received.first { $0.keyboardRequestID != nil })
+        let replacement = try XCTUnwrap(session.model.openKeyboard(displayID: 2))
+        XCTAssertEqual(session.model.keyboardPendingCount, 0)
+        session.mac.keyboardAcknowledgements = true
+        XCTAssertTrue(session.mac.send(DeskMessage(kind: "keyboardResult", keyboardRequestID: receipt.keyboardRequestID,
+                                                   keyboardResult: "posted")))
+        XCTAssertTrue(session.model.sendKeyboardText("current screen", target: replacement))
+        try await Loopback.waitUntil { session.model.keyboardPendingCount == 0 }
+        let delivered = session.mac.received.filter { $0.keyboardRequestID != nil }
+        XCTAssertEqual(delivered.filter { $0.displayID == 1 }.count, 1,
+                       "A late receipt cannot revive the former destination's remaining text.")
+        XCTAssertEqual(delivered.filter { $0.displayID == 2 }.map(\.text), ["current screen"])
+    }
+
+    func testDisconnectAndRemovedScreenInvalidateKeyboardPresentation() async throws {
+        let session = try await preparedSession()
+        defer { session.close() }
+        let first = try XCTUnwrap(session.model.openKeyboard(displayID: 2))
+        session.model.receive(DeskMessage(kind: "displays", displays: [DeskFixtures.display]))
+        XCTAssertNil(session.model.keyboardPresentationTarget)
+        XCTAssertFalse(session.model.sendKeyboardText("removed screen", target: first))
+        XCTAssertNil(session.model.openKeyboard(displayID: 2))
+        let remaining = try XCTUnwrap(session.model.openKeyboard(displayID: 1))
+        session.model.disconnect()
+        XCTAssertNil(session.model.keyboardPresentationTarget)
+        XCTAssertFalse(session.model.sendKeyboardText("ended session", target: remaining))
+        XCTAssertNil(session.model.openKeyboard(displayID: 1))
+    }
+
+    func testReconnectRequiresAnExplicitNewKeyboardOpening() async throws {
+        let session = try await Loopback.directSession()
+        defer { session.close() }
+        try await session.grantControl()
+        try await Loopback.waitUntil { session.model.keyboard.isSupported }
+        let oldTarget = try XCTUnwrap(session.model.openKeyboard(displayID: 1))
+        let oldReceiver = makeReceiver(model: session.model, target: oldTarget)
+        defer { oldReceiver.endInputSession() }
+
+        session.model.disconnect()
+        try await Loopback.waitUntil { !session.mac.isConnected }
+        session.model.pairingCode = session.mac.key.displayValue
+        session.model.connectDirectly()
+        try await Loopback.waitUntil(timeout: 15) { session.model.isLinked && session.mac.sessionCount == 2 }
+        try await session.grantControl()
+        try await Loopback.waitUntil { session.model.keyboard.isSupported }
+
+        XCTAssertNil(session.model.keyboardPresentationTarget)
+        oldReceiver.insertText("must not cross sessions")
+        XCTAssertFalse(session.model.sendKeyboardText("obsolete keyboard", target: oldTarget))
+        let current = try XCTUnwrap(session.model.openKeyboard(displayID: 1))
+        XCTAssertNotEqual(current.id, oldTarget.id)
+        XCTAssertTrue(session.model.sendKeyboardText("new session", target: current))
+        try await Loopback.waitUntil { session.model.keyboardPendingCount == 0 }
+        XCTAssertEqual(session.mac.received(inSession: 2).filter { $0.keyboardRequestID != nil }.map(\.text),
+                       ["new session"])
+    }
+
     func testDismissingUnrelatedPortraitKeyboardPreservesOtherScreensTyping() async throws {
         try await assertUnrelatedCancellationIsHarmless(.dismiss)
     }
@@ -128,6 +221,280 @@ final class KeyboardOwnershipTests: XCTestCase {
         }
     }
 
+    func testAutomaticFocusSelectsOnePresenterAndDismissalSuppressesRepeatedFocus() async throws {
+        let session = try await preparedSession()
+        defer { session.close() }
+        enableAutomaticKeyboard(session)
+        session.model.updateKeyboardPresenter(.display(1), isActive: true)
+        let firstFocus = UUID().uuidString
+        sendFocus(session, id: firstFocus)
+        let first = try XCTUnwrap(session.model.keyboardPresentationTarget)
+        XCTAssertEqual(first.presenter, .display(1))
+        XCTAssertEqual(first.automaticFocusID, firstFocus)
+        sendFocus(session, id: firstFocus)
+        XCTAssertEqual(session.model.keyboardPresentationTarget, first)
+        session.model.closeKeyboard(first)
+        sendFocus(session, id: firstFocus)
+        XCTAssertNil(session.model.keyboardPresentationTarget)
+
+        let nextFocus = UUID().uuidString
+        sendFocus(session, id: nextFocus)
+        let next = try XCTUnwrap(session.model.keyboardPresentationTarget)
+        XCTAssertNotEqual(first.id, next.id)
+        sendFocus(session, id: firstFocus, focused: false)
+        session.model.closeKeyboard(first)
+        XCTAssertEqual(session.model.keyboardPresentationTarget, next)
+        sendFocus(session, id: nextFocus, focused: false)
+        XCTAssertNil(session.model.keyboardPresentationTarget)
+        sendFocus(session, id: nextFocus)
+        XCTAssertNil(session.model.keyboardPresentationTarget, "Retired focus cannot reopen a sheet.")
+    }
+
+    func testExplicitReselectionKeepsVisibleReceiverButReopensDismissedKeyboard() async throws {
+        let session = try await preparedSession()
+        defer { session.close() }
+        enableAutomaticKeyboard(session)
+        let initialFocus = UUID().uuidString
+        sendFocus(session, id: initialFocus)
+        let initial = try XCTUnwrap(session.model.keyboardPresentationTarget)
+        let renewedFocus = UUID().uuidString
+        sendFocus(session, id: renewedFocus)
+        XCTAssertEqual(session.model.keyboardPresentationTarget, initial,
+                       "Renewing focus must not tear down the active native keyboard receiver.")
+        XCTAssertTrue(session.model.ownsKeyboard(initial),
+                      "The existing sheet's immutable target remains authorized after focus renewal.")
+        sendFocus(session, id: initialFocus, focused: false)
+        XCTAssertEqual(session.model.keyboardPresentationTarget, initial)
+        sendFocus(session, id: renewedFocus, focused: false)
+        XCTAssertNil(session.model.keyboardPresentationTarget)
+        sendFocus(session, id: UUID().uuidString)
+        let replacement = try XCTUnwrap(session.model.keyboardPresentationTarget)
+        session.model.closeKeyboard(replacement)
+        sendFocus(session, id: UUID().uuidString)
+        XCTAssertNotNil(session.model.keyboardPresentationTarget,
+                        "A new deliberate selection after Done can reopen the same Mac field.")
+        XCTAssertNotEqual(session.model.keyboardPresentationTarget?.id, replacement.id)
+        let current = session.model.keyboardPresentationTarget
+        session.model.closeKeyboard(replacement)
+        XCTAssertEqual(session.model.keyboardPresentationTarget, current,
+                       "A dismissed sheet cannot close the keyboard opened by reselection.")
+    }
+
+    func testAutomaticFocusFallsBackToActiveOverviewAndRespectsManualOwnership() async throws {
+        let session = try await preparedSession()
+        defer { session.close() }
+        enableAutomaticKeyboard(session)
+        session.model.updateKeyboardPresenter(.display(2), isActive: true)
+        sendFocus(session, id: UUID().uuidString)
+        let automatic = try XCTUnwrap(session.model.keyboardPresentationTarget)
+        XCTAssertEqual(automatic.presenter, .overview)
+        let manual = try XCTUnwrap(session.model.openKeyboard(displayID: 2))
+        XCTAssertNil(manual.automaticFocusID)
+        let focus = UUID().uuidString
+        sendFocus(session, id: focus)
+        sendFocus(session, id: focus, focused: false)
+        session.model.closeKeyboard(automatic)
+        XCTAssertEqual(session.model.keyboardPresentationTarget, manual)
+        XCTAssertFalse(session.model.sendKeyboardText("obsolete", target: automatic))
+    }
+
+    func testAutomaticFocusRequiresCapabilityFreshScreenAndActivePresenter() async throws {
+        let session = try await preparedSession()
+        defer { session.close() }
+        session.model.updateKeyboardPresenter(.overview, isActive: true)
+        sendFocus(session, id: UUID().uuidString)
+        XCTAssertNil(session.model.keyboardPresentationTarget)
+        enableAutomaticKeyboard(session)
+        sendFocus(session, id: UUID().uuidString, displayID: 99)
+        XCTAssertNil(session.model.keyboardPresentationTarget)
+        session.model.updateKeyboardPresenter(.overview, isActive: false)
+        let inactiveFocus = UUID().uuidString
+        sendFocus(session, id: inactiveFocus)
+        session.model.updateKeyboardPresenter(.overview, isActive: true)
+        sendFocus(session, id: inactiveFocus)
+        XCTAssertNil(session.model.keyboardPresentationTarget, "Foregrounding must not replay inactive focus.")
+        session.model.display(id: 1)?.clear()
+        let staleFocus = UUID().uuidString
+        sendFocus(session, id: staleFocus)
+        XCTAssertNil(session.model.keyboardPresentationTarget)
+        XCTAssertTrue(session.mac.sendFrame(session.frame, displayID: 1))
+        try await Loopback.waitUntil { session.model.canControl(displayID: 1) }
+        sendFocus(session, id: staleFocus)
+        XCTAssertNil(session.model.keyboardPresentationTarget)
+        sendFocus(session, id: UUID().uuidString)
+        XCTAssertNotNil(session.model.keyboardPresentationTarget)
+    }
+
+    func testAutomaticFocusClosesWhenPresenterLeavesAndOnStopOrDisconnect() async throws {
+        let session = try await preparedSession()
+        defer { session.close() }
+        enableAutomaticKeyboard(session)
+        let focus = UUID().uuidString
+        sendFocus(session, id: focus)
+        XCTAssertNotNil(session.model.keyboardPresentationTarget)
+        session.model.updateKeyboardPresenter(.overview, isActive: false)
+        XCTAssertNil(session.model.keyboardPresentationTarget)
+        session.model.updateKeyboardPresenter(.overview, isActive: true)
+        sendFocus(session, id: focus)
+        XCTAssertNil(session.model.keyboardPresentationTarget)
+        sendFocus(session, id: UUID().uuidString)
+        XCTAssertNotNil(session.model.keyboardPresentationTarget)
+        session.model.stopControl()
+        XCTAssertNil(session.model.keyboardPresentationTarget)
+        sendFocus(session, id: UUID().uuidString)
+        XCTAssertNil(session.model.keyboardPresentationTarget)
+        session.model.disconnect()
+        sendFocus(session, id: UUID().uuidString)
+        XCTAssertNil(session.model.keyboardPresentationTarget)
+    }
+
+    func testAutomaticFocusDoesNotReplayAcrossBackgroundOrReconnect() async throws {
+        let session = try await Loopback.directSession()
+        defer { session.close() }
+        try await session.grantControl()
+        try await Loopback.waitUntil { session.model.keyboard.isSupported }
+        enableAutomaticKeyboard(session)
+        let focus = UUID().uuidString
+        sendFocus(session, id: focus)
+        XCTAssertNotNil(session.model.keyboardPresentationTarget)
+        session.model.updateScene(session.scene, phase: .inactive)
+        XCTAssertNil(session.model.keyboardPresentationTarget)
+        session.model.updateScene(session.scene, phase: .active)
+        sendFocus(session, id: focus)
+        XCTAssertNil(session.model.keyboardPresentationTarget)
+
+        session.model.disconnect()
+        try await Loopback.waitUntil { !session.mac.isConnected }
+        session.model.pairingCode = session.mac.key.displayValue
+        session.model.connectDirectly()
+        try await Loopback.waitUntil(timeout: 15) { session.model.isLinked && session.mac.sessionCount == 2 }
+        try await session.grantControl()
+        try await Loopback.waitUntil { session.model.keyboard.isSupported }
+        sendFocus(session, id: UUID().uuidString)
+        XCTAssertNil(session.model.keyboardPresentationTarget, "A new connection must renegotiate focus support.")
+        enableAutomaticKeyboard(session)
+        sendFocus(session, id: focus)
+        XCTAssertNil(session.model.keyboardPresentationTarget, "A prior connection's focus cannot reopen typing.")
+        sendFocus(session, id: UUID().uuidString)
+        XCTAssertNotNil(session.model.keyboardPresentationTarget)
+    }
+
+    func testPhysicalKeyboardRequiresConnectedDeviceFreshScreenAndDeliberateSelection() async throws {
+        let session = try await preparedSession()
+        defer { session.close() }
+        session.model.hardwareKeyboardIsConnected = { false }
+        session.model.updateKeyboardPresenter(.display(1), isActive: true)
+        session.model.selectHardwareKeyboard(displayID: 1)
+        XCTAssertNil(session.model.keyboardPresentationTarget)
+        session.model.hardwareKeyboardIsConnected = { true }
+        XCTAssertNil(session.model.keyboardPresentationTarget, "Connecting a keyboard cannot claim focus.")
+        session.model.selectHardwareKeyboard(displayID: 2)
+        XCTAssertNil(session.model.keyboardPresentationTarget, "An inactive screen cannot own hardware typing.")
+        session.model.selectHardwareKeyboard(displayID: 1)
+        let target = try XCTUnwrap(session.model.keyboardPresentationTarget)
+        XCTAssertTrue(target.usesHardwareKeyboard)
+        XCTAssertTrue(session.model.sendKeyboardText("physical unicode 世界", target: target))
+        try await Loopback.waitUntil { session.model.keyboardPendingCount == 0 }
+        XCTAssertTrue(session.mac.received.contains { $0.text == "physical unicode 世界" && $0.displayID == 1 })
+        session.model.closeKeyboard(target)
+        session.model.display(id: 1)?.clear()
+        session.model.selectHardwareKeyboard(displayID: 1)
+        XCTAssertNil(session.model.keyboardPresentationTarget, "Stale pixels cannot receive hardware input.")
+    }
+
+    func testPhysicalOwnershipSuppressesAutomaticSheetAndManualKeyboardCanReplaceIt() async throws {
+        let session = try await preparedSession()
+        defer { session.close() }
+        session.model.hardwareKeyboardIsConnected = { true }
+        session.model.updateKeyboardPresenter(.display(1), isActive: true)
+        enableAutomaticKeyboard(session)
+        session.model.selectHardwareKeyboard(displayID: 1)
+        let hardware = try XCTUnwrap(session.model.keyboardPresentationTarget)
+        let focus = UUID().uuidString
+        sendFocus(session, id: focus)
+        sendFocus(session, id: focus, focused: false)
+        XCTAssertEqual(session.model.keyboardPresentationTarget, hardware)
+        let manual = try XCTUnwrap(session.model.openKeyboard(displayID: 1))
+        XCTAssertFalse(manual.usesHardwareKeyboard)
+        XCTAssertFalse(session.model.sendKeyboardText("late hardware", target: hardware))
+        session.model.closeKeyboard(hardware)
+        XCTAssertEqual(session.model.keyboardPresentationTarget, manual)
+        session.model.closeKeyboard(manual)
+        sendFocus(session, id: focus)
+        XCTAssertNil(session.model.keyboardPresentationTarget, "Focus consumed during physical typing cannot reopen a sheet.")
+    }
+
+    func testPhysicalKeyboardDisconnectAndSceneLossRetireOwnershipWithoutResume() async throws {
+        let session = try await preparedSession()
+        defer { session.close() }
+        var connected = true
+        session.model.hardwareKeyboardIsConnected = { connected }
+        session.model.updateKeyboardPresenter(.display(1), isActive: true)
+        session.model.selectHardwareKeyboard(displayID: 1)
+        let first = try XCTUnwrap(session.model.keyboardPresentationTarget)
+        connected = false
+        XCTAssertFalse(session.model.sendKeyboardText("after unplug", target: first), "Callback gates check device presence immediately.")
+        session.model.hardwareKeyboardDidDisconnect()
+        XCTAssertNil(session.model.keyboardPresentationTarget)
+        connected = true
+        session.model.selectHardwareKeyboard(displayID: 1)
+        let second = try XCTUnwrap(session.model.keyboardPresentationTarget)
+        XCTAssertNotEqual(first, second)
+        session.model.updateKeyboardPresenter(.display(1), isActive: false)
+        XCTAssertNil(session.model.keyboardPresentationTarget)
+        session.model.updateKeyboardPresenter(.display(1), isActive: true)
+        XCTAssertNil(session.model.keyboardPresentationTarget)
+        XCTAssertFalse(session.model.sendKeyboardText("retired screen", target: second))
+    }
+
+    func testExpandedShortcutsNegotiateThroughClientAndResetOnDisconnect() async throws {
+        let session = try await preparedSession()
+        defer { session.close() }
+        let target = try XCTUnwrap(session.model.openKeyboard(displayID: 1))
+        session.model.sendKeyboardKey("cmd+x", target: target)
+        XCTAssertFalse(session.model.supportsExtendedKeyboardKeys)
+        XCTAssertFalse(session.mac.received.contains { $0.text == "cmd+x" })
+        let response = DeskMessage.extendedKeyboardCapabilities
+        XCTAssertTrue(response.isValid)
+        XCTAssertTrue(session.mac.send(response))
+        try await Loopback.waitUntil { session.model.supportsExtendedKeyboardKeys }
+        session.model.sendKeyboardKey("cmd+x", target: target)
+        try await Loopback.waitUntil { session.mac.received.contains { $0.text == "cmd+x" } }
+        XCTAssertEqual(session.mac.received.filter { $0.text == "cmd+x" }.count, 1)
+        session.model.disconnect()
+        XCTAssertFalse(session.model.supportsExtendedKeyboardKeys)
+        XCTAssertFalse(session.model.keyboard.supportsExtendedKeys)
+    }
+
+    func testEnqueueOnUnavailableDisplayDoesNotCancelOtherDisplaysQueue() {
+        let delivery = KeyboardDelivery()
+        delivery.enable()
+        delivery.canControl = { $0 == 2 }
+        delivery.send = { _ in true }
+        XCTAssertTrue(delivery.enqueueText("keep\nme", displayID: 2))
+        let pending = delivery.pendingCount
+        XCTAssertGreaterThan(pending, 0)
+        XCTAssertFalse(delivery.enqueueText("blocked", displayID: 1))
+        XCTAssertEqual(delivery.pendingCount, pending)
+        delivery.cancel(endSession: true)
+    }
+
+    private func enableAutomaticKeyboard(_ session: LoopbackSession) {
+        let capabilities = DeskMessage(kind: "capabilities", videoCodec: DeskMessage.supportedVideoCodec,
+                                       keyboardFocus: true)
+        XCTAssertTrue(capabilities.isValid, "The fixture must pass the production capability validator.")
+        session.model.receive(capabilities)
+        session.model.updateKeyboardPresenter(.overview, isActive: true)
+    }
+
+    private func sendFocus(_ session: LoopbackSession, id: String, displayID: UInt32 = 1,
+                           focused: Bool = true) {
+        let message = DeskMessage(kind: "keyboardFocus", displayID: displayID,
+                                  focusID: id, textInputFocused: focused)
+        XCTAssertTrue(message.isValid, "The fixture must pass the production focus-message validator.")
+        session.model.receive(message)
+    }
+
     private func preparedSession() async throws -> LoopbackSession {
         let session = try await Loopback.discoveredSession()
         do {
@@ -156,6 +523,17 @@ final class KeyboardOwnershipTests: XCTestCase {
     private func makeReceiver(model: DeskClientModel, displayID: UInt32) -> RemoteKeyboardTextView {
         let receiver = RemoteKeyboardTextView()
         configure(receiver, model: model, displayID: displayID, enabled: true)
+        return receiver
+    }
+
+    private func makeReceiver(model: DeskClientModel,
+                              target: DeskClientModel.KeyboardPresentationTarget) -> RemoteKeyboardTextView {
+        let receiver = RemoteKeyboardTextView()
+        receiver.configure(isEnabled: true, focusRequest: UUID(),
+                           onText: { model.sendKeyboardText($0, target: target) },
+                           onKey: { model.sendKeyboardKey($0, target: target) },
+                           onCancel: { model.cancelKeyboardInputFromView(target: target) },
+                           destinationID: target.displayID)
         return receiver
     }
 

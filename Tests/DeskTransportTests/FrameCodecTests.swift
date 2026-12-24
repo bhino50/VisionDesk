@@ -54,7 +54,7 @@ final class PairingKeyTests: XCTestCase {
     }
 
     func testShortOrMalformedKeysAreRejected() {
-        for text in ["", "123456", String(repeating: "z", count: 32), String(repeating: "１", count: 32), String(repeating: "a", count: 31), String(repeating: "a", count: 33)] {
+        for text in ["", "123456", String(repeating: "z", count: 32), String(repeating: "１", count: 32), String(repeating: "a", count: 31), String(repeating: "a", count: 33), String(repeating: "-", count: 300) + String(repeating: "a", count: 32)] {
             XCTAssertNil(PairingKey(string: text))
         }
     }
@@ -123,6 +123,51 @@ final class BinaryFrameCodecTests: XCTestCase {
                        "a body is exactly the header plus the three declared runs")
         XCTAssertLessThan(frame.count, try FrameCodec.encode(message).count,
                           "the point of the binary body is to be smaller than base64 JSON")
+    }
+
+    func testFramedByteBudgetIncludesPrefixAndParameterSets() throws {
+        let message = keyframe(payloadBytes: 32_768)
+        for encode in [FrameCodec.encodeBinary, FrameCodec.encode] {
+            let frame = try encode(message, .max)
+            let exact = try encode(message, frame.count)
+            // JSONEncoder may emit fields in a different order on each pass.
+            // Both encodings must still use exactly the same budget and preserve all fields.
+            XCTAssertEqual(exact.count, frame.count)
+            let length = try FrameCodec.payloadLength(from: exact.prefix(FrameCodec.headerLength))
+            XCTAssertEqual(length, frame.count - FrameCodec.headerLength)
+            XCTAssertEqual(try decoded(body(of: exact)), message)
+            if body(of: frame).starts(with: FrameCodec.binaryMagic) { XCTAssertEqual(exact, frame) }
+            XCTAssertThrowsError(try encode(message, frame.count - 1)) {
+                XCTAssertEqual($0 as? FrameError, .exceedsByteBudget)
+            }
+        }
+    }
+
+    func testLegacyScreenQueueChecksBase64ExpansionAndPreservesValidation() throws {
+        for message in [keyframe(payloadBytes: 300_001), DeskMessage(kind: "frame", displayID: 1,
+                         jpeg: Data(repeating: 255, count: 300_002))] {
+            XCTAssertThrowsError(try FrameCodec.encode(message, byteBudget: 360_000)) {
+                XCTAssertEqual($0 as? FrameError, .exceedsByteBudget)
+            }
+            let frame = try FrameCodec.encode(message, byteBudget: 410_000)
+            XCTAssertEqual(try decoded(body(of: frame)), message)
+            var invalid = message
+            invalid.displayID = 0
+            XCTAssertThrowsError(try FrameCodec.encode(invalid, byteBudget: 0)) {
+                XCTAssertEqual($0 as? FrameError, .invalidMessage)
+            }
+        }
+    }
+
+    func testBinaryBodyWithinUnalignedDataSliceOutlivesCallerMutation() throws {
+        let message = keyframe(payloadBytes: 32_768)
+        var storage = Data([0])
+        storage.append(try FrameCodec.encodeBinary(message))
+        let bodyStart = 1 + FrameCodec.headerLength
+        let length = try FrameCodec.payloadLength(from: storage[1..<bodyStart])
+        let result = try FrameCodec.decode(storage[bodyStart...], expectedLength: length, allowsBinary: true)
+        storage.resetBytes(in: storage.startIndex..<storage.endIndex)
+        XCTAssertEqual(result, message)
     }
 
     func testMaximumSizedBinaryBodiesStayInsideTheFourMiBWireLimit() throws {
@@ -223,6 +268,37 @@ final class BinaryFrameCodecTests: XCTestCase {
             XCTAssertEqual(try decoded(body(of: try FrameCodec.encode(message))), message,
                            "whatever the binary body refuses, JSON still carries without loss")
         }
+    }
+
+    func testGestureTestStatusWorksInBothDirectionsWithOlderPeers() throws {
+        struct LegacyStatus: Decodable {
+            let version: Int
+            let kind: String
+            let status: String
+            let controlEnabled: Bool
+            let keepsPairing: Bool
+        }
+        let legacy = Data(#"{"version":1,"kind":"status","status":"Ready","controlEnabled":true}"#.utf8)
+        let oldStatus = try FrameCodec.decode(legacy, expectedLength: legacy.count)
+        XCTAssertNil(oldStatus.testMode)
+        let oldFields = try XCTUnwrap(JSONSerialization.jsonObject(with: body(of: FrameCodec.encode(oldStatus))) as? [String: Any])
+        XCTAssertNil(oldFields["testMode"])
+        for value in [false, true] {
+            let message = DeskMessage(kind: "status", status: "Ready", controlEnabled: true,
+                                      keepsPairing: true, testMode: value)
+            XCTAssertFalse(FrameCodec.supportsBinaryBody(message))
+            let json = body(of: try FrameCodec.encode(message))
+            XCTAssertEqual(try FrameCodec.decode(json, expectedLength: json.count), message)
+            XCTAssertEqual(try decoded(json), message)
+            let older = try JSONDecoder().decode(LegacyStatus.self, from: json)
+            XCTAssertEqual(older.version, 1)
+            XCTAssertEqual(older.kind, "status")
+            XCTAssertEqual(older.status, "Ready")
+            XCTAssertTrue(older.controlEnabled)
+            XCTAssertTrue(older.keepsPairing)
+        }
+        let invalid = Data(#"{"version":1,"kind":"heartbeat","testMode":true}"#.utf8)
+        rejects(invalid, "mode flag on non-status")
     }
 
     func testLegacyJSONBodiesAndOlderPeerCapabilitiesSurviveNegotiation() throws {

@@ -33,4 +33,16 @@ final class DisplayIdentityTests: XCTestCase {
                                              main: true, width: 1080, height: 1920),
                        "External · Display · Portrait, Main · ID 9")
     }
+
+    func testLongMultilingualModelKeepsIdentityAndFitsSharedDisplayList() {
+        for model in [String(repeating: "📺✨", count: 120), "e" + String(repeating: "\u{301}", count: 300)] {
+            let name = DisplayIdentity.name(localizedName: model, displayID: .max, builtIn: false,
+                                            main: true, width: 1080, height: 1920)
+            XCTAssertTrue(name.hasSuffix(" · Portrait, Main · ID 4294967295"))
+            XCTAssertFalse(name.contains("\u{fffd}"))
+            let display = DisplayInfo(id: .max, name: name, width: 1080, height: 1920, originX: 0,
+                                      originY: 0, pointWidth: 1080, pointHeight: 1920)
+            XCTAssertEqual(DisplayCapturePlan.select(inventory: [display]), [display])
+        }
+    }
 }

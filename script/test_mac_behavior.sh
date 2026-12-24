@@ -12,7 +12,10 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
-export DEVELOPER_DIR="${DEVELOPER_DIR:-$(xcode-select -p)}"
+# shellcheck source=script/lib/startup_preflight.sh
+source "$ROOT_DIR/script/lib/startup_preflight.sh"
+DEVELOPER_DIR="$(visiondesk_resolve_developer_dir any)" || exit 1
+export DEVELOPER_DIR
 
 # Building the product first produces the shared module interfaces and static archives.
 swift build --product VisionDeskMac
@@ -48,6 +51,7 @@ PRODUCTION_SOURCES=(
     Sources/VisionDeskMac/RemoteHostConfiguration.swift
     Sources/VisionDeskMac/RemoteAccessSupport.swift
     Sources/VisionDeskMac/OrderedVideoDelivery.swift
+    Sources/VisionDeskMac/CaptureLifecycle.swift
     Sources/VisionDeskMac/CompanionModel.swift
     Sources/VisionDeskMac/CompanionModel+RemoteAccess.swift
     Sources/VisionDeskMac/CompanionModel+Setup.swift
@@ -55,10 +59,10 @@ PRODUCTION_SOURCES=(
     Sources/VisionDeskMac/CompanionModel+Recovery.swift
     Sources/VisionDeskMac/LANHostSupport.swift
     Sources/VisionDeskMac/DisplayCapture.swift
-    Sources/VisionDeskMac/CaptureLifecycle.swift
     Sources/VisionDeskMac/H264Encoder.swift
     Sources/VisionDeskMac/VirtualDisplayManager.swift
     Sources/VisionDeskMac/DockAppLauncher.swift
+    Sources/VisionDeskMac/KeyboardFocusMonitor.swift
     Sources/VisionDeskMac/InputOutput.swift
     VisionApp/Services/DisplayGeometry.swift
     VisionApp/Services/KeyboardDelivery.swift
@@ -69,7 +73,7 @@ xcrun swiftc \
     -swift-version 5 \
     -sdk "$SDK_PATH" \
     -target "$TARGET_TRIPLE" \
-    -Onone -g \
+    -Onone -g -j "${VISION_DESK_CHECK_JOBS:-$(sysctl -n hw.physicalcpu)}" \
     -module-name MacBehaviorChecks \
     -I "$BIN_DIR" -I "$BIN_DIR/Modules" -I "$OUT_DIR/bridge-module" -I "$ROOT_DIR/Sources/VirtualDisplayBridge/include" -L "$BIN_DIR" -lDeskCore -lDeskTransport -lVirtualDisplayBridge \
     -o "$BINARY" \

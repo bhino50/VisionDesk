@@ -6,7 +6,9 @@ import SwiftUI
 struct MacDockLauncher: View {
     @ObservedObject var model: DeskClientModel
     @ObservedObject var launcher: MacDockLauncherModel
-    var expanded = false
+    let expanded: Bool
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .caption) private var itemWidth: CGFloat = 88
     @State private var selectedDisplayID: UInt32?
 
     init(model: DeskClientModel, expanded: Bool = false, defaultDisplayID: UInt32? = nil) {
@@ -25,10 +27,15 @@ struct MacDockLauncher: View {
                 }
                 Spacer()
                 Button(action: model.refreshDockApps) {
-                    Label("Refresh", systemImage: "arrow.clockwise")
+                    Label(launcher.isRefreshing ? "Refreshing…" : "Refresh", systemImage: "arrow.clockwise")
                 }
-                .disabled(!model.hasActiveWindow || !model.isLinked || !model.isMacResponsive)
+                .disabled(launcher.isRefreshing || !model.hasActiveWindow || !model.isLinked || !model.isMacResponsive)
                 .accessibilityHint("Reads the apps currently in your Mac’s Dock.")
+            }
+            if let error = launcher.refreshError {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if launcher.supportsPlacement {
                 Picker("Open on", selection: $selectedDisplayID) {
@@ -40,6 +47,7 @@ struct MacDockLauncher: View {
                         Text("Selected screen is no longer shared").tag(Optional(selectedDisplayID))
                     }
                 }
+                .pickerStyle(.menu)
                 .disabled(launcher.isLaunching)
                 .accessibilityHint("Choose which Mac screen receives the app window. No other app is closed.")
             } else {
@@ -50,23 +58,22 @@ struct MacDockLauncher: View {
             if !destinationAvailable {
                 Text("That screen is no longer shared. Choose another destination before opening an app.")
                     .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if launcher.apps.isEmpty {
                 Text("No launchable apps were found in your Mac’s Dock. Add an app there, then refresh.")
                     .font(.subheadline).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else if expanded {
-                ScrollView {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 4), spacing: 12) {
-                        appButtons
-                    }
+                // The display ornament already scrolls vertically.
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: itemWidth + 16), spacing: 12)], spacing: 12) {
+                    appButtons
                 }
-                .frame(maxHeight: 330)
             } else {
                 ScrollView(.horizontal) {
-                    HStack(alignment: .top, spacing: 12) { appButtons }
+                    LazyHStack(alignment: .top, spacing: 12) { appButtons }
                 }
-                .scrollIndicators(.hidden)
+                .scrollBounceBehavior(.basedOnSize)
             }
             if let status = launcher.launchStatus {
                 HStack(alignment: .top, spacing: 8) {
@@ -84,19 +91,36 @@ struct MacDockLauncher: View {
             if !model.isMacResponsive {
                 Text("Your Mac is not responding. App buttons will return when it reconnects.")
                     .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if model.isTestingInput {
+                Text("Turn off gesture testing on your Mac to open apps.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if model.isStopPending {
+                Text(model.controlSummary.detail).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             } else if !model.canControl {
-                HStack(alignment: .center) {
-                    Text("Viewing only. Request Control to open apps on your Mac.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Spacer(minLength: 4)
-                    Button("Request Control", action: model.resumeControl)
-                        .disabled(!model.canResumeControl)
-                }
+                viewingOnlyRow
             }
         }
-        .padding(expanded ? 22 : 14)
+        .padding(expanded ? 8 : 14)
         .background(.white.opacity(expanded ? 0 : 0.04), in: RoundedRectangle(cornerRadius: 18))
         .accessibilityIdentifier("mac-dock-launcher")
+    }
+
+    private var viewingOnlyRow: some View {
+        let stacked = dynamicTypeSize.isAccessibilitySize
+        let layout = stacked
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(alignment: .center, spacing: 8))
+        return layout {
+            Text("Viewing only. Request Control to open apps on your Mac.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if !stacked { Spacer(minLength: 4) }
+            Button("Request Control", action: model.resumeControl)
+                .disabled(!model.canResumeControl)
+        }
     }
 
     private var destinationAvailable: Bool {
@@ -117,9 +141,9 @@ struct MacDockLauncher: View {
                         }
                     }
                     .frame(width: 48, height: 48)
-                    Text(app.name).font(.caption).lineLimit(2)
+                    Text(app.name).font(.caption).lineLimit(2, reservesSpace: true)
                         .multilineTextAlignment(.center)
-                        .frame(width: 82, height: 34, alignment: .top)
+                        .frame(width: itemWidth, alignment: .top)
                 }
                 .padding(8)
                 .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14))

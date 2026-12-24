@@ -4,8 +4,10 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -81,6 +83,8 @@ class NativeTestLauncherTests(unittest.TestCase):
         actual = Path(__file__).resolve().parent
         for name in ("test_vision.sh", "vision_simulator.py"):
             shutil.copyfile(actual / name, self.script / name)
+        (self.script / "lib").mkdir()
+        shutil.copyfile(actual / "lib/startup_preflight.sh", self.script / "lib/startup_preflight.sh")
         (self.script / "generate_xcode_project.py").write_text("# Synthetic project generator.\n")
         self.tools = self.root / "tools"
         self.tools.mkdir()
@@ -112,6 +116,8 @@ result.mkdir(parents=True)
 print('Synthetic xcodebuild output')
 raise SystemExit(int(os.environ.get('FIXTURE_TEST_STATUS', '0')))
 ''')
+        # /usr/bin/python3 is an xcrun shim that cannot run under the synthetic Xcode path.
+        self.write_tool(self.tools / "python3", f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
         self.environment = dict(os.environ, DEVELOPER_DIR=str(self.developer),
                                 PATH=str(self.tools) + os.pathsep + os.environ["PATH"],
                                 FIXTURE_INVENTORY=str(self.inventory), FIXTURE_MARKER=str(self.marker),

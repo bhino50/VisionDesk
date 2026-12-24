@@ -9,7 +9,9 @@ import Foundation
 func runFrameDeliveryChecks(_ runner: CheckRunner) async {
     await runner.check("A burst collapses to one delivery carrying the newest frame") {
         let log = FrameLog()
-        let delivery = LatestFrameDelivery { id, jpeg in log.append(id: id, jpeg: jpeg) }
+        let delivery = LatestFrameDelivery { id, jpeg in
+            if let jpeg { log.append(id: id, jpeg: jpeg) }
+        }
         let burst = 500
 
         // The main actor cannot run the scheduled delivery until this check suspends, which
@@ -25,9 +27,24 @@ func runFrameDeliveryChecks(_ runner: CheckRunner) async {
         runner.expectEqual(log.entries.first?.jpeg, newest, "only the newest frame survives")
     }
 
+    await runner.check("Suspension wins over queued images until the next genuine frame") {
+        var results: [Data?] = []
+        let delivery = LatestFrameDelivery { _, jpeg in results.append(jpeg) }
+        delivery.submit(id: 1, jpeg: payload(1))
+        delivery.submit(id: 1, jpeg: nil)
+        await drainMainActor()
+        runner.expectEqual(results, [nil], "cache invalidated even with an image queued")
+        delivery.submit(id: 1, jpeg: nil)
+        delivery.submit(id: 1, jpeg: payload(2))
+        await drainMainActor()
+        runner.expectEqual(results, [nil, payload(2)], "a newer image can replace the invalidation")
+    }
+
     await runner.check("Delivery keeps accepting frames after each drain") {
         let log = FrameLog()
-        let delivery = LatestFrameDelivery { id, jpeg in log.append(id: id, jpeg: jpeg) }
+        let delivery = LatestFrameDelivery { id, jpeg in
+            if let jpeg { log.append(id: id, jpeg: jpeg) }
+        }
         let rounds = 4
         for round in 0..<rounds {
             delivery.submit(id: 3, jpeg: payload(round))
@@ -41,7 +58,9 @@ func runFrameDeliveryChecks(_ runner: CheckRunner) async {
 
     await runner.check("Capture-queue submissions stay bounded and end on the newest frame") {
         let log = FrameLog()
-        let delivery = LatestFrameDelivery { id, jpeg in log.append(id: id, jpeg: jpeg) }
+        let delivery = LatestFrameDelivery { id, jpeg in
+            if let jpeg { log.append(id: id, jpeg: jpeg) }
+        }
         let total = 240
         let queue = DispatchQueue(label: "VisionDesk.checks.capture", qos: .userInteractive)
 

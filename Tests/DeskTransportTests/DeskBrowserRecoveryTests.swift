@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import Network
 @testable import DeskTransport
 import XCTest
@@ -99,6 +100,45 @@ final class DeskBrowserRecoveryTests: XCTestCase {
         fakes.made[0].report(.ready)
         XCTAssertEqual(browser.status, searching)
         XCTAssertEqual(fakes.made.count, 1)
+    }
+
+    func testOfflineDiscoveryDoesNotAskForAPermissionAndResumesInPlace() {
+        let (browser, fakes, clock) = makeSubject()
+        browser.start()
+        fakes.made[0].report(.waiting(.posix(.ENETDOWN)))
+        XCTAssertFalse(browser.status.contains("access"))
+        XCTAssertTrue(browser.status.contains("network"))
+        XCTAssertTrue(clock.requested.isEmpty)
+        fakes.made[0].report(.ready)
+        XCTAssertEqual(browser.status, searching)
+        XCTAssertEqual(fakes.made.count, 1)
+    }
+
+    func testTerminalLocalNetworkDenialHasImmediateGuidanceAndManualRetry() {
+        let (browser, fakes, clock) = makeSubject()
+        browser.start()
+        fakes.made[0].report(.failed(.dns(ListenerProblem.dnsPolicyDenied)))
+        XCTAssertEqual(browser.status, failed)
+        XCTAssertTrue(fakes.made[0].isCancelled)
+        XCTAssertTrue(clock.requested.isEmpty)
+        browser.start()
+        fakes.made[1].report(.ready)
+        XCTAssertEqual(browser.status, searching)
+    }
+
+    func testRepeatedAndLateSnapshotsDoNotRepublishAnUnchangedList() {
+        let (browser, fakes, _) = makeSubject()
+        browser.start()
+        fakes.made[0].report(.ready)
+        var publications = 0
+        let subscription = browser.$results.dropFirst().sink { _ in publications += 1 }
+        defer { subscription.cancel() }
+        for _ in 0..<100 { fakes.made[0].reportEmptyResults() }
+        XCTAssertEqual(publications, 0)
+        browser.stop()
+        let afterStop = publications
+        fakes.made[0].reportEmptyResults()
+        XCTAssertEqual(publications, afterStop)
     }
 
     func testStopDuringTheWaitCancelsTheRestart() async throws {
@@ -280,6 +320,7 @@ private final class FakeBrowser: BonjourBrowsing {
 
     func report(_ state: NWBrowser.State) { onState?(state) }
     func overflow() { onResults?(.overflow) }
+    func reportEmptyResults() { onResults?(.snapshot([])) }
 }
 
 @MainActor

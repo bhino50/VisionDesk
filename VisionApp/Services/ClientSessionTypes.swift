@@ -99,7 +99,14 @@ extension RememberedMac: Codable {
         if let route = try? container.decodeIfPresent(MacRoute.self, forKey: .route), route.isValid {
             self.init(name: name, route: route)
         } else {
-            self.init(address: try container.decode(String.self, forKey: .address), name: name)
+            let legacy = try container.decode(String.self, forKey: .address)
+            guard let address = RemoteMacAddress(string: legacy) else {
+                throw DecodingError.dataCorruptedError(forKey: .address, in: container,
+                                                       debugDescription: "Invalid saved Mac address.")
+            }
+            // Legacy names may omit the port or use different case. Store a canonical
+            // route so a pending Stop remains recognizable after relaunch.
+            self.init(name: name, route: MacRoute(address))
         }
     }
 
@@ -185,7 +192,7 @@ enum ScreenInteractionMode: String, CaseIterable, Identifiable {
     }
     var instruction: String {
         switch self {
-        case .direct: return "Look at a target and tap to click. Pinch and move to drag it. Use Scroll to move through a page."
+        case .direct: return "Tap to click. Move to scroll. Hold briefly then move to drag. Hold still and release to right-click."
         case .pointer: return "Pinch and move to position the pointer, then tap to click at the pointer. Choose Drag to select or move items."
         case .interact: return "Pinch and move to drag with the Mac’s left button held."
         case .scroll: return "Pinch and move to scroll."

@@ -3,7 +3,7 @@
 ![VisionDesk illustrated workspace](images/visiondesk-hero.png)
 
 Keep your Mac applications on the Mac, and bring its existing displays into separate
-Apple Vision Pro windows. VisionDesk shares up to four connected physical displays.
+Apple Vision Pro windows. VisionDesk shares up to four attached or extra displays.
 The Mac must remain awake, logged in, and unlocked.
 
 ## 1. Get the Mac ready
@@ -20,19 +20,23 @@ Pro to control the Mac. Start with viewing if you only need the screens.
 
 ![Vision Pro pairing screen](images/vision-pairing.jpg)
 
-Allow Local Network access and choose your Mac. Enter the pairing key shown on the
+Allow Local Network access and choose your Mac, or use **Connect by Address** over a
+private VPN. Enter the pairing key shown on the
 Mac. Both devices need a network that allows them to communicate. The app can remember
 a successfully paired Mac so the next session does not need the key again.
 
 ## 3. Open and arrange your displays
 
-![Four-display overview](images/vision-workspace.jpg)
+![Overview with two sample displays](images/vision-workspace.jpg)
 
 Select a display preview to open that screen, or choose **Open All**. Each display gets
 its own window. Use visionOS window controls to move and resize the windows around you.
-The overview also offers larger previews and connection details.
+The overview also offers larger previews and connection details, and **Save Screens Here…**
+keeps the arrangement as a workspace you can reopen later.
 
-![Display window with pointer and keyboard controls](images/vision-controls.jpg)
+![Display windows arranged on either side of the overview](images/vision-controls.jpg)
+
+See [Controls & features](CONTROLS.md) for every gesture and option.
 
 When Mac control is enabled, focus the intended application on the Mac before typing.
 Use **Stop Control** to release remote input. **Stop Sharing** on the Mac ends sharing

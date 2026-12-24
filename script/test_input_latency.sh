@@ -3,7 +3,10 @@
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
-export DEVELOPER_DIR="${DEVELOPER_DIR:-$(xcode-select -p)}"
+# shellcheck source=script/lib/startup_preflight.sh
+source "$ROOT_DIR/script/lib/startup_preflight.sh"
+DEVELOPER_DIR="$(visiondesk_resolve_developer_dir any)" || exit 1
+export DEVELOPER_DIR
 swift build --product DeskCore >&2
 BIN_DIR="$(swift build --show-bin-path)"
 mkdir -p .build/input-latency-checks

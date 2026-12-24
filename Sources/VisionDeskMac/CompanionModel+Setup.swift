@@ -42,6 +42,19 @@ extension CompanionModel {
             guard selection.count > 1 else { return }
             selection.remove(id)
         }
+        if let displayIdentityProvider {
+            let counts = availableDisplays.reduce(into: [String: Int]()) { result, display in
+                if let uuid = displayIdentityProvider(display.id) { result[uuid, default: 0] += 1 }
+            }
+            let hasUniqueIdentities = selection.allSatisfy { selectedID in
+                guard let uuid = displayIdentityProvider(selectedID) else { return false }
+                return counts[uuid] == 1
+            }
+            guard hasUniqueIdentities else {
+                status = "Could not save that screen selection because macOS did not report a unique display ID. Use Choose First Four Automatically instead."
+                return
+            }
+        }
         selectedDisplayIDs = selection
         saveDisplaySelection(selection)
         refreshInventory()
@@ -59,6 +72,7 @@ extension CompanionModel {
     /// connects with the key it stored, so an empty key on screen calls for no new one.
     var setupReadiness: SetupReadiness {
         SetupReadiness(snapshot: SetupSnapshot(displayCount: displays.count,
+                                               availableDisplayCount: availableDisplays.count,
                                                screenRecordingAllowed: screenPermission,
                                                accessibilityAllowed: inputPermission,
                                                preparing: busy,
@@ -73,9 +87,11 @@ extension CompanionModel {
 
     /// Every display macOS reports, valid, unique and main-display first.
     static func liveInventory() -> [DisplayInfo] {
-        NSScreen.screens.compactMap { screen -> DisplayInfo? in
+        var seen = Set<UInt32>()
+        return NSScreen.screens.compactMap { screen -> DisplayInfo? in
             guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
             let id = number.uint32Value
+            guard seen.insert(id).inserted else { return nil }
             let bounds = CGDisplayBounds(id)
             let width = CGDisplayPixelsWide(id)
             let height = CGDisplayPixelsHigh(id)

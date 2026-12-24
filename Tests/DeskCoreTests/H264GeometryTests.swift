@@ -3,13 +3,13 @@ import XCTest
 
 final class H264GeometryTests: XCTestCase {
     /// Encodes just the bounded SPS prefix that determines allocation and crop geometry.
-    private func sps(widthMB: Int, heightMB: Int, profile: Int = 66, bottomCrop: Int = 0) -> Data {
+    private func sps(widthMB: Int, heightMB: Int, profile: Int = 66, bottomCrop: Int = 0, references: Int = 1) -> Data {
         var bits = ""
         func fixed(_ n: Int, _ count: Int) { bits += String(repeating: "0", count: max(0, count - String(n, radix: 2).count)) + String(n, radix: 2) }
         func ue(_ n: Int) { let word = String(n + 1, radix: 2); bits += String(repeating: "0", count: word.count - 1) + word }
         fixed(profile, 8); fixed(0, 8); fixed(40, 8); ue(0)
         if profile == 100 { ue(1); ue(0); ue(0); fixed(0, 1); fixed(0, 1) }
-        ue(0); ue(0); ue(0); ue(1); fixed(0, 1)
+        ue(0); ue(0); ue(0); ue(references); fixed(0, 1)
         ue(widthMB - 1); ue(heightMB - 1); fixed(1, 1); fixed(1, 1)
         fixed(bottomCrop == 0 ? 0 : 1, 1)
         if bottomCrop > 0 { ue(0); ue(0); ue(0); ue(bottomCrop) }
@@ -31,6 +31,61 @@ final class H264GeometryTests: XCTestCase {
             XCTAssertEqual(value.codedWidth, 1920); XCTAssertEqual(value.codedHeight, 1088)
             XCTAssertEqual(value.visibleWidth, 1920); XCTAssertEqual(value.visibleHeight, 1080)
         }
+    }
+
+    func testReferenceCountIsRetainedButDoesNotUnderestimateReorderStorage() throws {
+        for references in [0, 1, 16] {
+            let geometry = try XCTUnwrap(H264Geometry(sps: sps(widthMB: 160, heightMB: 90, references: references)))
+            XCTAssertEqual(geometry.maximumReferenceFrames, references)
+            XCTAssertEqual(geometry.decoderReservationBytes, 2560 * 1440 * 32)
+        }
+        XCTAssertNil(H264Geometry(sps: sps(widthMB: 160, heightMB: 90, references: 17)))
+    }
+
+    func testBudgetAdmitsValidatedMixedSharpDisplaysAndReleasesAllCapacity() throws {
+        let budget = H264DecoderBudget()
+        var leases: [H264DecoderBudget.Reservation] = []
+        for (width, height) in [(2560,1440),(2560,1440),(2160,3840),(2160,3840)] {
+            let geometry = try XCTUnwrap(H264Geometry(sps: sps(widthMB: width / 16, heightMB: height / 16)))
+            leases.append(try XCTUnwrap(budget.reserve(for: geometry)))
+        }
+        XCTAssertEqual(budget.reservedBytes, 766_771_200)
+        leases.forEach { $0.release(); $0.release() }
+        XCTAssertEqual(budget.reservedBytes, 0, "Explicit release is idempotent.")
+        leases.removeAll()
+        XCTAssertEqual(budget.reservedBytes, 0)
+    }
+
+    func testBudgetRejectsLargestSingleStreamAndFourLargePortraits() throws {
+        let budget = H264DecoderBudget()
+        let largest = try XCTUnwrap(H264Geometry(sps: sps(widthMB: 256, heightMB: 128)))
+        var leases: [H264DecoderBudget.Reservation] = []
+        for _ in 0..<3 { leases.append(try XCTUnwrap(budget.reserve(for: largest))) }
+        XCTAssertNil(budget.reserve(for: largest), "Four 256 MiB sessions exceed aggregate capacity.")
+        leases.removeAll()
+        XCTAssertEqual(budget.reservedBytes, 0, "Deinit releases reservations.")
+        let tooLarge = try XCTUnwrap(H264Geometry(sps: sps(widthMB: 256, heightMB: 129)))
+        XCTAssertNil(budget.reserve(for: tooLarge), "A legal wire geometry can exceed the per-session budget.")
+        XCTAssertEqual(budget.reservedBytes, 0)
+    }
+
+    func testConcurrentReservationsCannotOversubscribeAndReleasedCapacityCanBeReused() throws {
+        let geometry = try XCTUnwrap(H264Geometry(sps: sps(widthMB: 160, heightMB: 90)))
+        let budget = H264DecoderBudget(limit: geometry.decoderReservationBytes * 4)
+        let lock = NSLock()
+        var leases: [H264DecoderBudget.Reservation] = []
+        DispatchQueue.concurrentPerform(iterations: 100) { _ in
+            if let lease = budget.reserve(for: geometry) {
+                lock.lock(); leases.append(lease); lock.unlock()
+            }
+        }
+        XCTAssertEqual(leases.count, 4)
+        XCTAssertEqual(budget.reservedBytes, geometry.decoderReservationBytes * 4)
+        leases.removeAll()
+        XCTAssertEqual(budget.reservedBytes, 0)
+        let replacement = try XCTUnwrap(budget.reserve(for: geometry))
+        replacement.release()
+        XCTAssertEqual(budget.reservedBytes, 0)
     }
 
     func testCodedAllocationIsBoundedEvenWhenCropWouldFit() {

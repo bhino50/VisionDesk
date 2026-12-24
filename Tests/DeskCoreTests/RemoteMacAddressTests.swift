@@ -154,6 +154,8 @@ final class RemoteMacAddressTests: XCTestCase {
         XCTAssertNil(RemoteMacAddress(host: "mac.local:7000"), "A host must not carry a port.")
         XCTAssertNil(RemoteMacAddress(host: "mac.local\n"))
         XCTAssertNil(RemoteMacAddress(host: "[]"))
+        XCTAssertNil(RemoteMacAddress(host: "[mac.local]"))
+        XCTAssertNil(RemoteMacAddress(host: "[10.0.0.1]"))
     }
 
     func testEqualityComparesCanonicalHostAndPort() throws {
@@ -162,6 +164,27 @@ final class RemoteMacAddressTests: XCTestCase {
         XCTAssertNotEqual(first, RemoteMacAddress(string: "example-mac.ts.net:7001"))
         XCTAssertNotEqual(first, RemoteMacAddress(string: "example-mac.ts.net"))
         XCTAssertNotEqual(first, RemoteMacAddress(string: "laptop.ts.net:7000"))
+    }
+
+    func testIPv4MappedUnspecifiedIsRejectedAndPrivateClassificationRejectsMappedIPv6() throws {
+        for input in ["[::ffff:0.0.0.0]", "[::ffff:0:0]", "[::FFFF:0:0]:58271",
+                      "[fe80::1%en0]", "[fe80::1%lo0]", "[fe80::1%25en0]", "[::1%lo0]", "[ff02::1%lo0]",
+                      "10.0.0.1%en0", "mac%en0.local"] {
+            XCTAssertNil(RemoteMacAddress(string: input), "Expected \(input) to be rejected.")
+        }
+        XCTAssertNil(RemoteMacAddress(host: "::ffff:0.0.0.0"))
+        XCTAssertNil(RemoteMacAddress(host: "::ffff:0:0"))
+        for input in ["10.0.0.1", "172.16.0.1", "192.168.1.1", "100.64.0.1", "[fc00::1]", "[fd7a::1]"] {
+            XCTAssertTrue(try XCTUnwrap(RemoteMacAddress(string: input)).isPrivateIP, input)
+        }
+        for input in ["8.8.8.8", "127.0.0.1", "169.254.1.1", "[fe80::1]", "[::ffff:10.0.0.1]", "[::ffff:100.64.0.1]"] {
+            XCTAssertFalse(try XCTUnwrap(RemoteMacAddress(string: input)).isPrivateIP, input)
+        }
+        XCTAssertTrue(try XCTUnwrap(RemoteMacAddress(string: "100.64.0.1")).isTailnetIPv4)
+        XCTAssertTrue(try XCTUnwrap(RemoteMacAddress(string: "100.127.255.254")).isTailnetIPv4)
+        for input in ["100.63.255.255", "100.128.0.0", "[::ffff:100.64.0.1]"] {
+            XCTAssertFalse(try XCTUnwrap(RemoteMacAddress(string: input)).isTailnetIPv4, input)
+        }
     }
 
     func testParsingNeverResolvesTheName() throws {

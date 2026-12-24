@@ -15,6 +15,7 @@ public final class DeskConnection {
     public var onState: ((DeskLinkState) -> Void)?
 
     private let connection: NWConnection
+    private let cancelSlot = CancelSlot()
     private let handshakeTimeout: TimeInterval
     private let frameTimeout: TimeInterval
     private let idleTimeout: TimeInterval?
@@ -27,6 +28,9 @@ public final class DeskConnection {
     private var idleDeadline: DispatchWorkItem?
     private var idleGeneration: UInt64 = 0
     private var frameGeneration: UInt64 = 0
+    private var lastInboundUptime: TimeInterval = 0
+    private var frameStartedUptime: TimeInterval?
+    private var isReceivingFrame: Bool { frameStartedUptime != nil }
     private var messageDecodeTask: Task<Void, Never>?
     public private(set) var pendingBytes = 0
     public private(set) var droppedFrameCount: UInt64 = 0
@@ -37,7 +41,6 @@ public final class DeskConnection {
     /// Capacity is reserved for every display slot the protocol allows, whether or not it is
     /// streaming, so a display that starts late never has to win its share back from the others.
     static let maximumSharedDisplays = DeskMessage.maximumSharedDisplays
-    private var screenPendingBytes = 0
     private var screenPendingByDisplay: [UInt32: Int] = [:]
     /// True once the peer has advertised `DeskMessage.binaryWireFormat`. This gates only what this
     /// side may send, so a session starts as pure JSON and is only ever upgraded from there.
@@ -66,6 +69,8 @@ public final class DeskConnection {
         self.maximumPendingBytes = maximumPendingBytes
     }
 
+    deinit { cancelSlot.cancel() }
+
     public func start() {
         guard !hasStarted, !isStopped else { return }
         hasStarted = true
@@ -82,6 +87,8 @@ public final class DeskConnection {
         DispatchQueue.main.asyncAfter(deadline: .now() + handshakeTimeout, execute: deadline)
         publish(.connecting)
         guard !isStopped else { return }
+        let activeConnection = connection
+        cancelSlot.replace { activeConnection.cancel() }
         connection.start(queue: .main)
     }
 
@@ -90,11 +97,16 @@ public final class DeskConnection {
     @discardableResult
     public func send(_ message: DeskMessage) -> Bool {
         guard isReady, !isStopped else { return false }
+        // Receipts are cumulative. Skip one under pressure, keeping input ahead
+        // of diagnostics and keeping the control reserve free for button-up.
+        if message.kind == "frameReceipt", pendingBytes >= 16_384 { return false }
         let outgoing = advertising(message)
         // Compressed video is screen content on exactly the same terms as a JPEG frame: it is
         // droppable, it is bounded by the same queue, and it never reaches into the control
         // reserve. Everything else is control and must not be silently discarded.
         let isScreenContent = outgoing.kind == "frame" || outgoing.kind == "video"
+        let displayID = outgoing.displayID ?? 0
+        let byteBudget = isScreenContent ? availableScreenBytes(displayID: displayID) : maximumPendingBytes - pendingBytes
         let frame: Data
         do {
             // Screen content skips base64 and JSON once the peer has said it accepts a binary
@@ -103,16 +115,11 @@ public final class DeskConnection {
             // a narrower test than `isScreenContent`, which governs queueing: a frame the binary
             // header cannot represent exactly is still droppable screen content, sent as JSON.
             frame = isUsingBinaryWireFormat && FrameCodec.supportsBinaryBody(outgoing)
-                ? try FrameCodec.encodeBinary(outgoing)
-                : try FrameCodec.encode(outgoing)
-        } catch {
-            // Invalid local capture output must not terminate an otherwise healthy stream.
-            return false
-        }
-        let displayID = outgoing.displayID ?? 0
-        let limit = isScreenContent ? maximumPendingBytes - controlReserveBytes : maximumPendingBytes
-        guard frame.count <= limit - pendingBytes,
-              !isScreenContent || admitsScreenContent(frame.count, displayID: displayID) else {
+                ? try FrameCodec.encodeBinary(outgoing, byteBudget: byteBudget)
+                : try FrameCodec.encode(outgoing, byteBudget: byteBudget)
+        } catch FrameError.exceedsByteBudget {
+            // Large optional replies can wait. Losing one is no reason to end the session.
+            if ["frameReceipt", "apps", "clipboard"].contains(outgoing.kind) { return false }
             if isScreenContent {
                 droppedFrameCount &+= 1
             } else {
@@ -120,27 +127,29 @@ public final class DeskConnection {
                 finish("The connection is too slow for control. Reconnect and try again.")
             }
             return false
+        } catch {
+            // Invalid local capture output must not terminate an otherwise healthy stream.
+            return false
         }
+        let frameBytes = frame.count
         // Recorded only once the frame is committed to the queue, so a dropped or refused
         // advertisement never leaves this side believing the peer was told something.
         if outgoing.kind == "capabilities" {
             hasSentCapabilities = true
             didAdvertiseBinary = didAdvertiseBinary || outgoing.wireFormat == DeskMessage.binaryWireFormat
         }
-        pendingBytes += frame.count
+        pendingBytes += frameBytes
         if isScreenContent {
-            screenPendingBytes += frame.count
-            screenPendingByDisplay[displayID, default: 0] += frame.count
+            screenPendingByDisplay[displayID, default: 0] += frameBytes
         }
         connection.send(content: frame, completion: .contentProcessed { [weak self] error in
             MainActor.assumeIsolated {
                 guard let self, !self.isStopped else { return }
                 // Clamped rather than asserted: a completion that somehow ran twice must not
                 // leave a negative counter, which would silently widen every budget below.
-                self.pendingBytes = max(0, self.pendingBytes - frame.count)
+                self.pendingBytes = max(0, self.pendingBytes - frameBytes)
                 if isScreenContent {
-                    self.screenPendingBytes = max(0, self.screenPendingBytes - frame.count)
-                    let remaining = max(0, self.screenPendingByDisplay[displayID, default: 0] - frame.count)
+                    let remaining = max(0, self.screenPendingByDisplay[displayID, default: 0] - frameBytes)
                     if remaining == 0 { self.screenPendingByDisplay.removeValue(forKey: displayID) }
                     else { self.screenPendingByDisplay[displayID] = remaining }
                 }
@@ -162,7 +171,7 @@ public final class DeskConnection {
         max(0, screenCeilingBytes - displayReservationBytes * Self.maximumSharedDisplays)
     }
 
-    /// Decides whether one screen frame may be queued.
+    /// The largest screen message this display can queue right now.
     ///
     /// A keyframe can legitimately exceed a per-display reservation — the encoder's burst
     /// allowance permits it, and refusing it only provokes another, equally large keyframe. So a
@@ -172,15 +181,15 @@ public final class DeskConnection {
     /// is entitled to: every display retains a full reservation even at the global ceiling.
     /// A display that has already borrowed is held to its reservation, so one large frame still
     /// cannot authorize a backlog queued behind it.
-    private func admitsScreenContent(_ byteCount: Int, displayID: UInt32) -> Bool {
+    private func availableScreenBytes(displayID: UInt32) -> Int {
         let reservation = displayReservationBytes
         let displayPending = screenPendingByDisplay[displayID, default: 0]
         let borrowed = screenPendingByDisplay.values.reduce(0) { $0 + max(0, $1 - reservation) }
         let allowance = displayPending == 0
             ? reservation + max(0, screenSurplusBytes - borrowed)
             : reservation
-        return byteCount <= allowance - displayPending
-            && byteCount <= screenCeilingBytes - screenPendingBytes
+        // pendingBytes includes every display and control, so this also enforces the global cap.
+        return min(allowance - displayPending, screenCeilingBytes - pendingBytes)
     }
 
     /// Cancels immediately. The receiver must release input when the channel closes.
@@ -249,14 +258,14 @@ public final class DeskConnection {
         guard !isStopped else { return }
         receiveComponent(length: length, isHeader: false) { [weak self] data, complete in
             guard let self, !self.isStopped else { return }
-            self.frameDeadline?.cancel()
-            self.frameDeadline = nil
+            self.frameStartedUptime = nil
             // Read as of this frame's arrival, not as of its decode: a body that reached this
             // side before it advertised the binary format is judged by the rule in force then.
             let allowsBinary = self.didAdvertiseBinary
-            // Ordinary input/heartbeat messages are tiny: deliver inline without a scheduling
-            // hop on the Mac. Only bulky payloads need the background parsing path.
-            if length <= 4_096 {
+            // Ordinary input/heartbeat messages are tiny, and negotiated binary `\0VD1` frames use
+            // a fixed 36-byte header over a zero-copy slice: decode both inline without a Task
+            // scheduling hop. Keep bulky JSON payloads on the background parsing path.
+            if length <= 4_096 || (allowsBinary && FrameCodec.isBinaryBody(data)) {
                 self.deliverDecoded(try? FrameCodec.decode(data, expectedLength: length, allowsBinary: allowsBinary), complete: complete)
                 return
             }
@@ -276,10 +285,13 @@ public final class DeskConnection {
     private func deliverDecoded(_ message: DeskMessage?, complete: Bool) {
         guard !isStopped else { return }
         guard let message else { finish("Invalid message."); return }
-        observeAdvertisement(in: message)
-        guard !isStopped else { return }
+        let peerAdvertisedBinary = observeAdvertisement(in: message)
         onMessage?(message)
         guard !isStopped else { return }
+        if peerAdvertisedBinary, !hasSentCapabilities {
+            send(DeskMessage(kind: "capabilities", videoCodec: DeskMessage.supportedVideoCodec))
+            guard !isStopped else { return }
+        }
         if complete { finish("The other device disconnected.") }
         else { receiveHeader() }
     }
@@ -296,19 +308,18 @@ public final class DeskConnection {
         return advertised
     }
 
-    /// Records a peer's binary-body advertisement and answers it at most once.
+    /// Records a peer's binary-body advertisement and returns whether this side should emit a
+    /// fallback acknowledgement if the application does not send its own capabilities response.
     ///
-    /// The client advertises on connect, so the Mac's acknowledgement is the only capabilities
-    /// message the Mac ever sends, and the client — having already sent its own — stays silent on
-    /// receiving it. Each side is bounded at one capabilities message per connection, which is
-    /// what keeps an acknowledgement from being acknowledged in turn. An unrecognized format is
-    /// ignored rather than answered, so a future value cannot be mistaken for this one.
-    private func observeAdvertisement(in message: DeskMessage) {
+    /// Enabling `isUsingBinaryWireFormat` before `onMessage` lets a reply stream sent inside
+    /// `onMessage` use binary immediately, while deferring the fallback acknowledgement until
+    /// after `onMessage` avoids emitting a duplicate, bare `capabilities` message when the
+    /// application replies with its own feature flags. An unrecognized format is ignored.
+    private func observeAdvertisement(in message: DeskMessage) -> Bool {
         guard message.kind == "capabilities",
-              message.wireFormat == DeskMessage.binaryWireFormat else { return }
+              message.wireFormat == DeskMessage.binaryWireFormat else { return false }
         isUsingBinaryWireFormat = true
-        guard !hasSentCapabilities else { return }
-        send(DeskMessage(kind: "capabilities", videoCodec: DeskMessage.supportedVideoCodec))
+        return true
     }
 
     @MainActor
@@ -320,25 +331,33 @@ public final class DeskConnection {
 
     private func receiveComponent(length: Int, isHeader: Bool, buffer: ReceiveBuffer? = nil, completion: @escaping (Data, Bool) -> Void) {
         guard !isStopped else { return }
-        // A shared buffer prevents repeated Data copy-on-write as network fragments arrive.
-        let buffer = buffer ?? ReceiveBuffer(capacity: length)
-        let remaining = length - buffer.data.count
-        // Detect the first header byte promptly to start the existing stall deadline. After
-        // the header, the deadline already runs: aggregate the payload instead of waking the
-        // main queue once per small network fragment.
+        let received = buffer?.data.count ?? 0
+        let remaining = length - received
+        // Detect the first header byte promptly. After that the stall deadline already runs.
         connection.receive(minimumIncompleteLength: isHeader ? 1 : remaining, maximumLength: remaining) { [weak self] data, _, complete, error in
             MainActor.assumeIsolated {
                 guard let self, !self.isStopped else { return }
-                if let data { buffer.data.append(data) }
-                if !buffer.data.isEmpty, self.frameDeadline == nil { self.beginFrameDeadline() }
+                if data?.isEmpty == false, !self.isReceivingFrame { self.beginFrameDeadline() }
                 guard error == nil else {
-                    self.finish(self.frameDeadline != nil ? "Truncated frame." : "The secure connection was interrupted.")
+                    self.finish(self.isReceivingFrame ? "Truncated frame." : "The secure connection was interrupted.")
                     return
                 }
+                guard let data, !data.isEmpty else {
+                    self.finish(isHeader && received == 0 ? "The other device disconnected." : "Truncated frame.")
+                    return
+                }
+                // Network.framework usually supplies the complete body. Hand that allocation to
+                // the decoder directly. Only fragmented components need a separate accumulator.
+                if received == 0, data.count == length {
+                    completion(data, complete)
+                    return
+                }
+                let buffer = buffer ?? ReceiveBuffer(capacity: length)
+                buffer.data.append(data)
                 if buffer.data.count == length {
                     completion(buffer.data, complete)
-                } else if complete || data?.isEmpty != false {
-                    self.finish(isHeader && buffer.data.isEmpty ? "The other device disconnected." : "Truncated frame.")
+                } else if complete {
+                    self.finish("Truncated frame.")
                 } else {
                     self.receiveComponent(length: length, isHeader: isHeader, buffer: buffer, completion: completion)
                 }
@@ -348,33 +367,65 @@ public final class DeskConnection {
 
     private func beginIdleDeadline() {
         guard let idleTimeout else { return }
-        idleDeadline?.cancel()
+        lastInboundUptime = ProcessInfo.processInfo.systemUptime
+        guard idleDeadline == nil else { return }
+        scheduleIdleDeadline(after: idleTimeout)
+    }
+
+    private func scheduleIdleDeadline(after delay: TimeInterval) {
+        guard let idleTimeout else { return }
         idleGeneration &+= 1
         let generation = idleGeneration
         let deadline = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, self.idleDeadline != nil, self.idleGeneration == generation else { return }
+                guard let self, !self.isStopped, self.idleDeadline != nil, self.idleGeneration == generation else { return }
+                // Leave in-flight frames to `frameDeadline` and background JSON decodes to finish;
+                // `receiveHeader()` re-arms the idle deadline once delivery completes.
+                if self.isReceivingFrame || self.messageDecodeTask != nil {
+                    self.idleDeadline = nil
+                    return
+                }
+                let remaining = idleTimeout - (ProcessInfo.processInfo.systemUptime - self.lastInboundUptime)
+                if remaining > 0.005 {
+                    self.scheduleIdleDeadline(after: remaining)
+                    return
+                }
+                self.idleDeadline = nil
                 self.finish("The other device stopped responding. Reconnect and try again.")
             }
         }
         idleDeadline = deadline
-        DispatchQueue.main.asyncAfter(deadline: .now() + idleTimeout, execute: deadline)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: deadline)
     }
 
     private func beginFrameDeadline() {
-        idleDeadline?.cancel()
-        idleDeadline = nil
+        frameStartedUptime = ProcessInfo.processInfo.systemUptime
+        guard frameDeadline == nil else { return }
+        scheduleFrameDeadline(after: frameTimeout)
+    }
+
+    private func scheduleFrameDeadline(after delay: TimeInterval) {
         frameGeneration &+= 1
         let generation = frameGeneration
         let deadline = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, self.frameDeadline != nil, self.frameGeneration == generation else { return }
+                guard let self, !self.isStopped, self.frameDeadline != nil, self.frameGeneration == generation else { return }
+                guard let started = self.frameStartedUptime else {
+                    self.frameDeadline = nil
+                    return
+                }
+                let remaining = self.frameTimeout - (ProcessInfo.processInfo.systemUptime - started)
+                if remaining > 0.005 {
+                    self.scheduleFrameDeadline(after: remaining)
+                    return
+                }
+                self.frameDeadline = nil
                 self.finish("Truncated frame.")
             }
         }
         frameDeadline = deadline
         // Once a peer begins a frame it must finish promptly, even if it leaves TLS open.
-        DispatchQueue.main.asyncAfter(deadline: .now() + frameTimeout, execute: deadline)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: deadline)
     }
 
     private func publish(_ state: DeskLinkState) {
@@ -390,16 +441,17 @@ public final class DeskConnection {
         waitingFailure = nil
         deadline?.cancel()
         deadline = nil
+        frameStartedUptime = nil
         frameDeadline?.cancel()
         frameDeadline = nil
         idleDeadline?.cancel()
         idleDeadline = nil
         messageDecodeTask?.cancel()
         messageDecodeTask = nil
+        cancelSlot.replace(with: nil)
         connection.stateUpdateHandler = nil
         connection.cancel()
         pendingBytes = 0
-        screenPendingBytes = 0
         screenPendingByDisplay.removeAll()
         let observer = stateObserver
         let callback = onState
@@ -431,8 +483,8 @@ enum ConnectionProblem: Equatable {
             default: self = .other
             }
         case .tls: self = .secureHandshake
-        // Specialized transports added by newer SDKs use the same generic guidance.
-        // Avoid naming those cases so this source still builds with older SDKs.
+        // Other Network.framework error families, including Wi-Fi Aware on newer SDKs,
+        // use the generic guidance for the TCP and Bonjour routes VisionDesk supports.
         default: self = .other
         }
     }
@@ -456,5 +508,26 @@ enum ConnectionProblem: Equatable {
         case .other:
             return "The connection failed. Check that the Mac is awake and sharing and that both devices can reach each other, then try again."
         }
+    }
+}
+
+/// Thread-safe one-shot cancellation slot so `@MainActor` owners can release active
+/// `Network.framework` or `DispatchSource` resources in `deinit` without firing callbacks.
+final class CancelSlot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var action: (() -> Void)?
+
+    func replace(with action: (() -> Void)?) {
+        lock.lock()
+        self.action = action
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        let pending = action
+        action = nil
+        lock.unlock()
+        pending?()
     }
 }

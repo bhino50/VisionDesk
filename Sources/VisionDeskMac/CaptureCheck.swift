@@ -11,8 +11,13 @@ final class CaptureCheck {
     /// create a saved credential or turn off the owner's remembered sharing preferences.
     static func makeModel() -> CompanionModel {
         let key = PairingKey.generate()
-        return CompanionModel(loadLANKey: { key }, saveLANKey: { _ in },
-                              saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in })
+        return CompanionModel(saveTargetFrameRate: { _ in },
+                              loadLANKey: { key }, saveLANKey: { _ in }, deleteLANKey: {},
+                              saveLANConfiguration: { _ in },
+                              loadRemoteKey: { nil }, saveRemoteKey: { _ in }, deleteRemoteKey: {},
+                              saveRemoteConfiguration: { _ in },
+                              allowClipboard: false, saveAllowClipboard: { _ in },
+                              readClipboard: { nil }, writeClipboard: { _ in })
     }
 
     private var subscription: AnyCancellable?
@@ -25,8 +30,7 @@ final class CaptureCheck {
             write(["success": false, "reason": "Recording permission or an idle companion is required."])
             return
         }
-        // Every delivered image counts, idle repeats included, which is what proves capture is
-        // alive. Thumbnails are coalesced and skip identical repeats, so they no longer can.
+        // Count idle repeats too so the check also covers a stationary desktop.
         subscription = model.imageDelivered.sink { [weak self] id in
             guard let self else { return }
             let now = ProcessInfo.processInfo.systemUptime
@@ -74,6 +78,7 @@ final class CaptureCheck {
 
     private func write(_ report: [String: Any]) {
         var dated = report
+        dated["reportID"] = ProcessInfo.processInfo.visionDeskReportID
         dated["timestamp"] = ISO8601DateFormatter().string(from: Date())
         let url = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("capture-check.json")
         do {

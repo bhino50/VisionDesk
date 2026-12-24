@@ -11,6 +11,8 @@ final class MacDockLauncherModel: ObservableObject {
     @Published private(set) var apps: [DockAppInfo] = []
     @Published private(set) var icons: [String: UIImage] = [:]
     @Published private(set) var isAvailable = false
+    @Published private(set) var isRefreshing = false
+    @Published private(set) var refreshError: String?
     @Published private(set) var supportsPlacement = false
     @Published private(set) var launchingAppID: String?
     @Published private(set) var launchStatus: String?
@@ -24,6 +26,8 @@ final class MacDockLauncherModel: ObservableObject {
     private var sessionID: UUID?
     private var requestID: String?
     private var timeoutTask: Task<Void, Never>?
+    private var refreshTimeout: Task<Void, Never>?
+    private var refreshGeneration: UInt64 = 0
 
     init(timeoutNanoseconds: UInt64 = 10_000_000_000) {
         self.timeoutNanoseconds = timeoutNanoseconds
@@ -40,6 +44,7 @@ final class MacDockLauncherModel: ObservableObject {
         timeoutTask?.cancel()
         timeoutTask = nil
         requestID = nil
+        finishRefresh()
         sessionID = nil
         apps = []
         icons = [:]
@@ -51,8 +56,35 @@ final class MacDockLauncherModel: ObservableObject {
     }
 
     func refresh() {
-        guard sessionID != nil, isAvailable, canRefresh() else { return }
-        _ = send(DeskMessage(kind: "requestApps"))
+        guard let session = sessionID, isAvailable, !isRefreshing, canRefresh() else { return }
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
+        isRefreshing = true
+        refreshError = nil
+        // The host returns a complete catalog with no request ID. There can be
+        // only one refresh in progress; the current session's next catalog ends it.
+        let sent = send(DeskMessage(kind: "requestApps"))
+        guard session == sessionID, isRefreshing, refreshGeneration == generation else { return }
+        guard sent else {
+            finishRefresh(error: "Couldn’t request the Mac Dock. Try Refresh again.")
+            return
+        }
+        let duration = timeoutNanoseconds
+        refreshTimeout = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: duration) }
+            catch { return }
+            guard !Task.isCancelled, let self, self.sessionID == session,
+                  self.isRefreshing, self.refreshGeneration == generation else { return }
+            self.finishRefresh(error: "The Mac Dock didn’t refresh. Check your connection and try again.")
+        }
+    }
+
+    private func finishRefresh(error: String? = nil) {
+        refreshGeneration &+= 1
+        refreshTimeout?.cancel()
+        refreshTimeout = nil
+        if isRefreshing { isRefreshing = false }
+        if refreshError != error { refreshError = error }
     }
 
     func launch(appID: String, displayID: UInt32? = nil) {
@@ -65,8 +97,12 @@ final class MacDockLauncherModel: ObservableObject {
         launchSucceeded = nil
         launchStatus = "Opening \(app.name) on your Mac…"
         // A failed send may synchronously tear down this entire session.
-        guard send(DeskMessage(kind: "launchApp", displayID: displayID, appID: appID, appRequestID: request)),
-              sessionID == session, requestID == request else { return }
+        let sent = send(DeskMessage(kind: "launchApp", displayID: displayID, appID: appID, appRequestID: request))
+        guard sessionID == session, requestID == request else { return }
+        guard sent else {
+            finish(status: "Couldn’t send the request to open \(app.name). Try again.", succeeded: false)
+            return
+        }
         timeoutTask = Task { @MainActor [weak self] in
             guard let duration = self?.timeoutNanoseconds else { return }
             do { try await Task.sleep(nanoseconds: duration) }
@@ -87,14 +123,22 @@ final class MacDockLauncherModel: ObservableObject {
         switch message.kind {
         case "apps":
             guard let catalog = message.dockApps else { return }
-            // Decode once per catalog, never once per UI redraw or launch-status update.
-            icons = Dictionary(uniqueKeysWithValues: catalog.compactMap { app in
-                guard let data = app.iconPNG, let image = Self.decodeIcon(data) else { return nil }
-                return (app.id, image)
-            })
-            apps = catalog
-            supportsPlacement = message.appPlacement == true
-            isAvailable = true
+            finishRefresh()
+            if apps != catalog {
+                // Avoid decoding unchanged icons on every refresh, including reorders.
+                let previous = Dictionary(uniqueKeysWithValues: apps.map { ($0.id, $0) })
+                icons = Dictionary(uniqueKeysWithValues: catalog.compactMap { app in
+                    guard let data = app.iconPNG else { return nil }
+                    if previous[app.id]?.iconPNG == data, let cached = icons[app.id] {
+                        return (app.id, cached)
+                    }
+                    guard let image = Self.decodeIcon(data) else { return nil }
+                    return (app.id, image)
+                })
+                apps = catalog
+            }
+            if supportsPlacement != (message.appPlacement == true) { supportsPlacement = message.appPlacement == true }
+            if !isAvailable { isAvailable = true }
         case "appLaunchResult":
             guard let requestID, message.appRequestID == requestID,
                   message.appID == launchingAppID, let succeeded = message.appLaunchSucceeded else { return }

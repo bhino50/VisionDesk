@@ -22,7 +22,7 @@ import Security
 public enum PairingKeyStoreError: Error, Equatable, Sendable, LocalizedError {
     /// The saved-device label was empty, oversized, or not plain ASCII.
     case invalidAccount
-    /// macOS refused access: the Keychain is locked, or a prompt was denied or cancelled.
+    /// The Keychain is locked, or a prompt was denied or cancelled.
     case accessDenied(OSStatus)
     /// This build is not signed with the entitlement needed to reach its own item.
     case notEntitled(OSStatus)
@@ -38,7 +38,11 @@ public enum PairingKeyStoreError: Error, Equatable, Sendable, LocalizedError {
         case .invalidAccount:
             return "That saved-Mac name cannot be used. Use 1 to 128 plain characters with no line breaks, and no leading or trailing space."
         case let .accessDenied(status):
+            #if os(visionOS)
+            return "Vision Pro could not access the saved pairing key (Keychain status \(status)). Unlock this Vision Pro and try again."
+            #else
             return "macOS would not unlock the saved pairing key (Keychain status \(status)). Unlock this Mac, allow VisionDesk access to its keychain item, then try again."
+            #endif
         case let .notEntitled(status):
             return "This build of VisionDesk is not signed with the entitlement needed to reach its keychain item (Keychain status \(status)). Run a signed build, then pair again."
         case .untrustedItemPolicy:
@@ -46,7 +50,7 @@ public enum PairingKeyStoreError: Error, Equatable, Sendable, LocalizedError {
         case .unreadableItem:
             return "The saved pairing key is not readable. Forget this Mac and pair again to replace it."
         case let .keychainFailure(status):
-            return "macOS could not read or write the saved pairing key (Keychain status \(status)). Try again, or forget this Mac and pair again."
+            return "VisionDesk could not access the saved pairing key (Keychain status \(status)). Try again, then check Keychain access on this device."
         }
     }
 }
@@ -319,7 +323,18 @@ public struct SystemPairingKeychain: PairingKeychain {
 
 /// Reads and writes the pairing key this Mac remembers for a saved device.
 public struct PairingKeyStore: Sendable {
-    public static let defaultService = "org.visiondesk.VisionDesk.pairing"
+    public static let standardService = "org.visiondesk.VisionDesk.pairing"
+    /// An app first installed under another service name keeps its saved pairing by naming that
+    /// service in its signed Info.plist (see `config/mac-pairing-service.txt` in BUILD.md).
+    public static let defaultService = resolvedService(
+        Bundle.main.object(forInfoDictionaryKey: "VisionDeskPairingService"))
+
+    static func resolvedService(_ configured: Any?) -> String {
+        guard let name = configured as? String,
+              name.range(of: "^[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+\\z", options: .regularExpression) != nil
+        else { return standardService }
+        return name
+    }
 
     /// Long enough for a device name a person would actually type.
     private static let maximumAccountLength = 128
@@ -389,6 +404,11 @@ public struct PairingKeyStore: Sendable {
         var attributes = query
         attributes.merge(changes) { _, new in new }
         let added = keychain.addItem(attributes)
+        if added == errSecDuplicateItem {
+            let retried = keychain.updateItem(query, attributes: changes)
+            guard retried == errSecSuccess else { throw Self.failure(retried) }
+            return
+        }
         guard added == errSecSuccess else { throw Self.failure(added) }
     }
 

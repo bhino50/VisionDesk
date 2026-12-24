@@ -46,6 +46,34 @@ final class PairingPersistenceWarningTests: XCTestCase {
         XCTAssertEqual(keychain.writeCount, 1)
     }
 
+    func testTemporaryRetryUsesCurrentMacWhenSavingOverAnotherMacFailed() async throws {
+        let keychain = MemoryKeychain()
+        keychain.forcedStatus = errSecInteractionNotAllowed
+        let saved = RememberedMac(address: "192.0.2.4:58271", name: "Previously saved")
+        let preferences = MemoryRememberedMacStore()
+        preferences.save(saved)
+        let model = DeskClientModel(keys: Loopback.store(keychain), preferences: preferences, retryDelays: [])
+        let mac = MockMac()
+        let scene = UUID()
+        defer { model.updateScene(scene, phase: nil); mac.stop() }
+        model.updateScene(scene, phase: .active)
+        try mac.start(allowReconnect: true)
+        try await Loopback.waitUntil { mac.endpoint != nil }
+        model.directAddress = try Loopback.address(for: mac)
+        model.pairingCode = mac.key.displayValue
+        model.connectDirectly()
+        try await Loopback.waitUntil { model.isLinked && model.pairingPersistenceWarning != nil }
+        XCTAssertNil(model.temporaryReconnectName)
+        mac.stop()
+        try await Loopback.waitUntil { !model.isLinked && model.canReconnectNow }
+        XCTAssertEqual(model.temporaryReconnectName, model.connectedName)
+        XCTAssertNotEqual(model.temporaryReconnectName, saved.name)
+        XCTAssertEqual(model.rememberedMac, saved)
+        model.disconnect()
+        XCTAssertNil(model.temporaryReconnectName)
+        XCTAssertEqual(model.rememberedMac, saved)
+    }
+
     func testSuccessfulForgetClearsSaveWarningWithoutEndingViewing() async throws {
         let keychain = MemoryKeychain()
         keychain.forcedStatus = errSecInteractionNotAllowed

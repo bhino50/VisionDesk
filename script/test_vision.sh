@@ -19,18 +19,21 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
-export DEVELOPER_DIR="${DEVELOPER_DIR:-$(xcode-select -p)}"
+# shellcheck source=script/lib/startup_preflight.sh
+source "$ROOT_DIR/script/lib/startup_preflight.sh"
+DEVELOPER_DIR="$(visiondesk_resolve_developer_dir full-xcode)" || exit 1
+export DEVELOPER_DIR
 XCODEBUILD="$DEVELOPER_DIR/usr/bin/xcodebuild"
-if [[ ! -x "$XCODEBUILD" ]]; then
-    echo "Set DEVELOPER_DIR to a full Xcode installation with visionOS support." >&2
-    exit 1
-fi
 
 SIM_ID="${1:-${VISION_DESK_SIM_ID:-}}"
 if [[ -z "$SIM_ID" ]]; then
     echo "usage: $0 <simulator-udid>   (or set VISION_DESK_SIM_ID)" >&2
     echo "List the available visionOS simulators with:" >&2
     echo "  xcrun simctl list devices available | grep -B1 -i vision" >&2
+    exit 2
+fi
+if [[ ! "$SIM_ID" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]]; then
+    echo "Simulator identifier must be a UUID. Pass an existing visionOS simulator UDID." >&2
     exit 2
 fi
 OUTPUT_BASE="${VISION_DESK_TEST_OUTPUT_BASE:-$ROOT_DIR/build/vision-tests}"

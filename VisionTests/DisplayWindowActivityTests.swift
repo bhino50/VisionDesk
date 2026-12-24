@@ -6,6 +6,20 @@ import UIKit
 
 @MainActor
 final class DisplayWindowActivityTests: XCTestCase {
+    func testWindowNavigationKeepsItsOwnReservationAndRestoresEarlierDisplayValues() throws {
+        let first = DisplayWindowRoute(displayID: 7, openingToken: UUID())
+        let retry = DisplayWindowRoute(displayID: 7, openingToken: UUID())
+        XCTAssertNotEqual(first, retry, "A late cancelled window must never claim a new request.")
+        let encoded = try JSONEncoder().encode(first)
+        XCTAssertEqual(try JSONDecoder().decode(DisplayWindowRoute.self, from: encoded), first)
+        let previous = try JSONEncoder().encode(UInt32(7))
+        XCTAssertEqual(try JSONDecoder().decode(DisplayWindowRoute.self, from: previous),
+                       DisplayWindowRoute(displayID: 7, openingToken: nil))
+        for data in [Data("0".utf8), Data(#"{"displayID":0}"#.utf8), Data("-1".utf8)] {
+            XCTAssertThrowsError(try JSONDecoder().decode(DisplayWindowRoute.self, from: data))
+        }
+    }
+
     func testDragActivityCarriesOnlyCanonicalLocalDisplayNavigation() {
         for id: UInt32 in [1, 10, UInt32.max] {
             let activity = DisplayWindowActivity.make(displayID: id)
@@ -32,6 +46,18 @@ final class DisplayWindowActivityTests: XCTestCase {
         XCTAssertNil(DisplayWindowActivity.displayID(from: foreign))
     }
 
+    func testOpeningActivityCarriesItsExactRequestIdentity() {
+        let token = UUID()
+        let activity = DisplayWindowActivity.make(displayID: 7, openingToken: token)
+        XCTAssertEqual(DisplayWindowActivity.displayID(from: activity), 7)
+        XCTAssertEqual(DisplayWindowActivity.openingToken(from: activity), token)
+        XCTAssertEqual(activity.userInfo?.count, 1)
+        XCTAssertNil(DisplayWindowActivity.openingToken(from: DisplayWindowActivity.make(displayID: 7)),
+                     "Older persisted scene activities remain readable without an opening token.")
+        activity.userInfo = ["openingRequest": "not-a-uuid"]
+        XCTAssertNil(DisplayWindowActivity.openingToken(from: activity))
+    }
+
     func testInAppScreenRequestReservesCreationAndReusesExistingNativeWindow() {
         var requests: [UInt32] = [], activated: [String] = []
         let registry = DeskWindowRegistry(activate: { activated.append($0) })
@@ -39,7 +65,7 @@ final class DisplayWindowActivityTests: XCTestCase {
 
         for _ in 0..<5 { DisplayWindowActivity.open(displayID: 7, registry: registry, request: request) }
         XCTAssertEqual(requests, [7], "Repeated in-app actions must not create duplicate windows.")
-        registry.register(.display(7), owner: UUID(), sessionID: "screen-7")
+        registry.register(.display(7), owner: UUID(), sessionID: "screen-7", openingToken: registry.openingToken(for: .display(7)))
         DisplayWindowActivity.open(displayID: 7, registry: registry, request: request)
         XCTAssertEqual(requests, [7])
         XCTAssertEqual(activated, ["screen-7"])
@@ -61,7 +87,7 @@ final class DisplayWindowActivityTests: XCTestCase {
         failures[0]()
         DisplayWindowActivity.open(displayID: 7, registry: registry, request: request)
         XCTAssertEqual(failures.count, 2, "An older failure cannot release the newer reservation.")
-        registry.register(.display(7), owner: UUID(), sessionID: "screen-7")
+        registry.register(.display(7), owner: UUID(), sessionID: "screen-7", openingToken: registry.openingToken(for: .display(7)))
         failures[1]()
         XCTAssertTrue(registry.isOpen(7), "A late failure cannot remove the window that opened.")
         XCTAssertNil(registry.message)
@@ -76,7 +102,7 @@ final class DisplayWindowActivityTests: XCTestCase {
         XCTAssertNotNil(registry.message)
         registry.open(.display(7)) { created += 1 }
         XCTAssertEqual(created, 2)
-        registry.register(.display(7), owner: UUID(), sessionID: "live")
+        registry.register(.display(7), owner: UUID(), sessionID: "live", openingToken: registry.openingToken(for: .display(7)))
         registry.creationFailed(.display(7), token: first)
         XCTAssertTrue(registry.isOpen(7))
     }
@@ -196,6 +222,25 @@ final class DisplayWindowActivityTests: XCTestCase {
         }
     }
 
+    func testNativeRequestedSceneCarriesOpeningIdentityThroughSwiftUI() async throws {
+        let initial = Set(UIApplication.shared.openSessions.map(\.persistentIdentifier))
+        addTeardownBlock { @MainActor in try await self.destroyTestScenes(preserving: initial) }
+        let existingAnchors = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows).flatMap { anchors(in: $0) }
+        let registry = try XCTUnwrap(existingAnchors.first { $0.boundKey == .overview }?.boundRegistry)
+        DisplayWindowActivity.open(displayID: 781, registry: registry)
+        let token = try XCTUnwrap(registry.openingToken(for: .display(781)))
+        try await Loopback.waitUntil(timeout: 10) { registry.isOpen(781) }
+        let created = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows).flatMap { anchors(in: $0) }
+            .filter { $0.boundKey == .display(781) }
+        XCTAssertEqual(created.count, 1)
+        let anchor = try XCTUnwrap(created.first)
+        XCTAssertEqual(anchor.openingToken, token)
+        XCTAssertEqual(registry.entries[.display(781)]?.owner, anchor.owner)
+        XCTAssertNil(registry.openingToken(for: .display(781)))
+    }
+
     private func destroyTestScenes(preserving initial: Set<String>) async throws {
         let scenes = UIApplication.shared.connectedScenes.filter { !initial.contains($0.session.persistentIdentifier) }
         let sessions = UIApplication.shared.openSessions.filter { !initial.contains($0.persistentIdentifier) }
@@ -223,5 +268,32 @@ final class DisplayWindowActivityTests: XCTestCase {
 
     private func anchors(in view: UIView) -> [DeskWindowAnchor.Anchor] {
         (view as? DeskWindowAnchor.Anchor).map { [$0] } ?? view.subviews.flatMap { anchors(in: $0) }
+    }
+
+    func testMenuAndOverviewShareOneRequestAndCanRetryAfterAnError() throws {
+        var requests: [UInt32] = []
+        var failures: [() -> Void] = []
+        var activated: [String] = []
+        let registry = DeskWindowRegistry(activate: { activated.append($0) })
+        func tap() {
+            registry.openDisplays([9]) { id in
+                requests.append(id)
+                let key = DeskWindowRegistry.Key.display(id)
+                guard let token = registry.openingToken(for: key) else { XCTFail("Missing reservation"); return }
+                failures.append { registry.creationFailed(key, token: token) }
+            }
+        }
+        tap()
+        tap()
+        XCTAssertEqual(requests, [9])
+        try XCTUnwrap(failures.first)()
+        XCTAssertNotNil(registry.message)
+        tap()
+        registry.register(.display(9), owner: UUID(), sessionID: "live", openingToken: registry.openingToken(for: .display(9)))
+        failures.forEach { $0() }
+        tap()
+        XCTAssertEqual(requests, [9, 9])
+        XCTAssertEqual(activated, ["live"])
+        XCTAssertNil(registry.message)
     }
 }

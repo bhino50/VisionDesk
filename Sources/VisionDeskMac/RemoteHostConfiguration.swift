@@ -11,8 +11,13 @@ struct RemoteHostConfiguration: Equatable {
     var keepAwake: Bool
     var ownerPaused = false
     var peerPaused = false
-    /// Owner availability revocation; separate from VPN mode and retained pairing.
-    var sharingStopped = false
+    /// Stop Sharing must survive an app relaunch without discarding the VPN setup.
+    var sharingPaused = false
+    /// A failed or interrupted Forget must not let a subsequent Enable reuse the old key.
+    var forgetPending = false
+
+    /// The 0.5 releases stored the same decision under this name.
+    private static let legacySharingStopped = "remote.sharingStopped"
 
     static let disabled = Self(enabled: false, address: "", allowControl: false, keepAwake: true)
 
@@ -23,7 +28,8 @@ struct RemoteHostConfiguration: Equatable {
              keepAwake: defaults.object(forKey: "remote.keepAwake") as? Bool ?? true,
              ownerPaused: defaults.bool(forKey: "remote.ownerPaused"),
              peerPaused: defaults.bool(forKey: "remote.peerPaused"),
-             sharingStopped: defaults.bool(forKey: "remote.sharingStopped"))
+             sharingPaused: defaults.bool(forKey: "remote.sharingPaused") || defaults.bool(forKey: legacySharingStopped),
+             forgetPending: defaults.bool(forKey: "remote.forgetPending"))
     }
 
     func save(to defaults: UserDefaults = .standard) {
@@ -33,7 +39,9 @@ struct RemoteHostConfiguration: Equatable {
         defaults.set(keepAwake, forKey: "remote.keepAwake")
         defaults.set(ownerPaused, forKey: "remote.ownerPaused")
         defaults.set(peerPaused, forKey: "remote.peerPaused")
-        defaults.set(sharingStopped, forKey: "remote.sharingStopped")
+        defaults.set(sharingPaused, forKey: "remote.sharingPaused")
+        defaults.removeObject(forKey: Self.legacySharingStopped)
+        defaults.set(forgetPending, forKey: "remote.forgetPending")
     }
 }
 
@@ -216,33 +224,40 @@ enum HostSessionNotice: CaseIterable, Hashable {
 /// A stale or unknown live reading may therefore pause sharing, but can never clear a pause and
 /// silently restore pixels or control after the owner leaves the console session.
 struct HostSessionFlags: Equatable {
-    private var confirming: Set<HostSessionNotice> = []
+    /// Covers at least one `CompanionModel.selfHealInterval` (15 s) plus scheduling slack so a
+    /// recovery notice arriving ahead of the OS state update can still confirm, while expiring
+    /// stale unconfirmed tokens.
+    static let confirmationWindowSeconds: TimeInterval = 20
+    private var confirming: [HostSessionNotice: TimeInterval] = [:]
     var locked = false
     var sessionInactive = false
     var screensAsleep = false
     var sleeping = false
     var blocksResume: Bool { locked || sleeping || sessionInactive || screensAsleep }
 
-    mutating func apply(_ notice: HostSessionNotice, at _: TimeInterval) {
+    mutating func apply(_ notice: HostSessionNotice, at now: TimeInterval) {
         switch notice {
-        case .locked: confirming.remove(.unlocked); locked = true
-        case .unlocked: confirming.insert(.unlocked); locked = false
+        case .locked: confirming.removeValue(forKey: .unlocked); locked = true
+        case .unlocked: confirming[.unlocked] = now; locked = false
         case .willSleep: sleeping = true
         case .didWake: sleeping = false
-        case .screensSlept: confirming.remove(.screensWoke); screensAsleep = true
-        case .screensWoke: confirming.insert(.screensWoke); screensAsleep = false
-        case .sessionResigned: confirming.remove(.sessionActivated); sessionInactive = true
-        case .sessionActivated: confirming.insert(.sessionActivated); sessionInactive = false
+        case .screensSlept: confirming.removeValue(forKey: .screensWoke); screensAsleep = true
+        case .screensWoke: confirming[.screensWoke] = now; screensAsleep = false
+        case .sessionResigned: confirming.removeValue(forKey: .sessionActivated); sessionInactive = true
+        case .sessionActivated: confirming[.sessionActivated] = now; sessionInactive = false
         }
     }
 
     /// Live state can revoke availability but cannot manufacture an affirmative resume signal.
-    mutating func apply(_ live: HostSessionObservation) {
+    mutating func apply(_ live: HostSessionObservation, at now: TimeInterval? = nil) {
+        if let now {
+            confirming = confirming.filter { now - $0.value >= 0 && now - $0.value < Self.confirmationWindowSeconds }
+        }
         // A recovery notice can precede the corresponding OS value change.
         // Keep its permission to clear only that latch, consuming it on confirmation.
-        if !live.screenLocked && confirming.remove(.unlocked) != nil { locked = false }
-        if live.onConsole && confirming.remove(.sessionActivated) != nil { sessionInactive = false }
-        if !live.displaysAsleep && confirming.remove(.screensWoke) != nil { screensAsleep = false }
+        if !live.screenLocked && confirming.removeValue(forKey: .unlocked) != nil { locked = false }
+        if live.onConsole && confirming.removeValue(forKey: .sessionActivated) != nil { sessionInactive = false }
+        if !live.displaysAsleep && confirming.removeValue(forKey: .screensWoke) != nil { screensAsleep = false }
         locked = locked || live.screenLocked
         sessionInactive = sessionInactive || !live.onConsole
         screensAsleep = screensAsleep || live.displaysAsleep
@@ -306,7 +321,7 @@ final class CompanionWindowLifecycle {
     private var openScene: (@MainActor () -> Void)?
     private var launched = false
 
-    init(activate: @escaping @MainActor () -> Void = { NSApp.activate(ignoringOtherApps: true) }) {
+    init(activate: @escaping @MainActor () -> Void = { NSApp.activate() }) {
         self.activate = activate
     }
 
@@ -334,16 +349,18 @@ final class CompanionWindowLifecycle {
     func windowAppeared(_ model: CompanionModel, arguments: [String] = CommandLine.arguments) -> Bool {
         guard !launched else { return false }
         launched = true
-        // Launch arguments cannot grant capture or control consent. New remote setup must
-        // use the owner's existing configuration UI; only already-saved hosting starts here.
-        model.startSavedHosting()
+        // Launch arguments cannot grant capture or control consent. Isolated diagnostic
+        // modes never auto-start saved hosting; otherwise only already-saved hosting starts here.
+        let isolated = arguments.contains("--capture-check")
+            || arguments.contains("--input-latency-check")
+            || arguments.contains("--pairing-store-check")
+        if !isolated { model.startSavedHosting() }
         return true
     }
 
-    /// Closing the setup window leaves the session and remembered listener available from
-    /// the menu bar. Stop Sharing and Quit remain the explicit ways to end sharing.
+    /// Closing the window ends the key reveal. Both listener modes stay in the menu bar.
     @MainActor
     func windowClosed(_ model: CompanionModel) {
-        // The remembered listener remains available from the menu bar when this window closes.
+        model.hidePairingKey()
     }
 }

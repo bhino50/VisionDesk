@@ -16,7 +16,7 @@ Use the files attached to the [VisionDesk release](https://github.com/bhino50/Vi
 | `VisionDesk-visionOS-arm64-unsigned.zip` | A compiled headset app for a separately managed signing workflow; it cannot install as downloaded |
 | `SHA256SUMS`, `BUILD.json`, `privacy-scan.json` | Checking download integrity, source/build facts, and packaging inspection results |
 
-While the repository is private, downloads require access to it. A checksum verifies that a file matches the release manifest; it does not independently establish that the publisher or application is trustworthy. Developers can verify all downloaded files with `shasum -a 256 -c SHA256SUMS` in their download folder.
+A checksum verifies that a file matches the release manifest; it does not independently establish that the publisher or application is trustworthy. Developers can verify all downloaded files with `shasum -a 256 -c SHA256SUMS` in their download folder.
 
 ## Install on the Mac
 
@@ -47,8 +47,10 @@ Xcode and Apple account provisioning are required for this preview. Development 
 2. Open **VisionDesk** on Vision Pro and allow **Local Network** access. Choose the Mac from Nearby Macs. Both devices need a network that allows direct communication; guest networks can block this.
 3. Show the pairing key on the Mac and enter it on Vision Pro. Treat the key as a password: do not include it in screenshots, messages, or bug reports.
 4. Choose a screen preview or **Open All**. You can also pinch and hold a preview, drag it into empty space, and release to open its own window. Move and resize windows with the standard visionOS controls. Portrait screens keep their display proportions.
-5. For input, grant **Accessibility** on the Mac and enable **Allow the paired Vision Pro to control this Mac**. Use **Request Control** on the headset if shown. Choose **Point & Click**, **Trackpad**, or **Scroll** as needed; open **Keyboard** to type. Focus the intended Mac app before sending text or shortcuts.
+5. For input, grant **Accessibility** on the Mac and enable **Allow the paired Vision Pro to control this Mac**. Use **Request Control** on the headset if shown. Choose **Point & Click**, **Trackpad**, **Drag**, or **Scroll** as needed; open **Keyboard** to type. Focus the intended Mac app before sending text or shortcuts.
 6. Choose **Stop Control** to release input or **Stop Sharing** to end the stream. Closing the companion window can leave sharing active in its menu bar.
+
+For gestures, saved workspaces, clipboard, and display options, see [Controls & features](CONTROLS.md).
 
 Pairing credentials are saved in the devices' Keychains when remembered pairing is enabled. The app cannot wake a sleeping Mac or log into a locked account.
 

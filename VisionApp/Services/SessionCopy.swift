@@ -66,7 +66,7 @@ enum SessionCopy {
     /// headset's is unanswered. A pending Stop outranks everything, because from the moment it is
     /// pressed nothing from this headset reaches the Mac.
     static func controlSummary(isControlEnabled: Bool, isStopPending: Bool, isMacResponsive: Bool,
-                               macStatus: String) -> ControlSummary {
+                               macStatus: String, testMode: Bool = false) -> ControlSummary {
         if isStopPending {
             return ControlSummary(title: "Control stopped",
                                   detail: "Nothing you do here reaches your Mac. Waiting for your Mac to confirm.",
@@ -78,6 +78,14 @@ enum SessionCopy {
                                  symbol: "pause.circle", tone: .attention, action: .stopControl)
                 : ControlSummary(title: "Viewing only", detail: "Waiting for your Mac to respond.",
                                  symbol: "pause.circle", tone: .attention, action: .none)
+        }
+        if testMode {
+            return ControlSummary(
+                title: isControlEnabled ? "Testing gestures" : "Test mode",
+                detail: isControlEnabled
+                    ? "Your Mac counts gestures without moving the pointer. Typing and app launches are off."
+                    : "Choose Enable Test Input on your Mac to count gestures, or turn off test mode in Diagnostics.",
+                symbol: "hand.tap", tone: .neutral, action: isControlEnabled ? .stopControl : .none)
         }
         if isControlEnabled {
             return ControlSummary(title: "You're in control",
@@ -127,7 +135,7 @@ enum SessionCopy {
     }
 
     static func notRespondingDetail(seconds: TimeInterval, willRecover: Bool, canReconnect: Bool) -> String {
-        let whole = seconds.isFinite ? max(0, Int(seconds.rounded(.down))) : 0
+        let whole = seconds.isFinite && seconds > 0 && seconds < Double(Int.max) ? Int(seconds) : 0
         let quiet = "Nothing has arrived from your Mac for \(whole) s."
         if willRecover {
             return "\(quiet) VisionDesk reconnects on its own if this continues. Choose Reconnect to try now."

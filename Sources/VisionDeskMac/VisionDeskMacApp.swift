@@ -4,68 +4,99 @@ import ApplicationServices
 import Combine
 import DeskCore
 
+extension ProcessInfo {
+    var usesIsolatedDiagnosticModel: Bool {
+        let args = arguments
+        return args.contains("--capture-check")
+            || args.contains("--input-latency-check")
+            || args.contains("--pairing-store-check")
+    }
+
+    var visionDeskReportID: String {
+        let args = arguments
+        guard let index = args.firstIndex(of: "--runtime-report-id"), index + 1 < args.count else { return "manual" }
+        return args[index + 1]
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var model: CompanionModel? { didSet { runDiagnosticsWhenReady() } }
     let companionWindow = CompanionWindowLifecycle()
     private var captureCheck: CaptureCheck?
+    private var diagnosticsTask: Task<Void, Never>?
     private var hasLaunched = false
     private var diagnosticsStarted = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         hasLaunched = true
         runDiagnosticsWhenReady()
     }
 
     private func runDiagnosticsWhenReady() {
+        let args = CommandLine.arguments
+        let runPairingStore = args.contains("--pairing-store-check")
+        let runInputLatency = args.contains("--input-latency-check")
+        let runCapture = args.contains("--capture-check")
+        let runRuntimeReport = args.contains("--runtime-report")
         guard hasLaunched, let model, !diagnosticsStarted,
-              CommandLine.arguments.contains("--runtime-report") || CommandLine.arguments.contains("--capture-check") || CommandLine.arguments.contains("--input-latency-check") || CommandLine.arguments.contains("--pairing-store-check") else { return }
+              runRuntimeReport || runCapture || runInputLatency || runPairingStore else { return }
         diagnosticsStarted = true
-        Task { @MainActor [self] in
-            if CommandLine.arguments.contains("--pairing-store-check") {
+        diagnosticsTask = Task { @MainActor [weak self] in
+            if runPairingStore {
                 PairingStoreCheck.run()
-                if !CommandLine.arguments.contains("--runtime-report") { return }
+                if !runRuntimeReport && !runInputLatency && !runCapture { return }
             }
             // Bind to the window's actual onAppear instead of assuming it appears by 0.8s.
             for _ in 0..<20 {
-                if NSApp.windows.contains(where: { $0.isVisible }) { break }
+                if !Self.reportedWindows().isEmpty { break }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
             for _ in 0..<100 {
                 if !model.busy { break }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
-            writeRuntimeReport(model)
-            if CommandLine.arguments.contains("--input-latency-check") {
+            guard !Task.isCancelled, let self else { return }
+            self.writeRuntimeReport(model)
+            if runInputLatency {
                 await InputLatencyCheck().run()
-            } else if CommandLine.arguments.contains("--capture-check") {
+            }
+            if runCapture && !Task.isCancelled {
                 let check = CaptureCheck()
-                captureCheck = check
+                self.captureCheck = check
                 await check.run(model: model)
-                captureCheck = nil
-            } else if CommandLine.arguments.contains("--runtime-report") {
+                self.captureCheck = nil
+            }
+            if runRuntimeReport && !runInputLatency && !runCapture {
                 // A short opt-in observation window verifies codec choice and reconnects on
                 // the actual signed host; no pairing key or desktop pixels enter the report.
                 for _ in 0..<40 {
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                     guard !Task.isCancelled else { return }
-                    writeRuntimeReport(model)
+                    self.writeRuntimeReport(model)
                 }
             }
         }
     }
 
+    private static func reportedWindows() -> [String] {
+        NSApp.windows.compactMap { window in
+            guard window.isVisible,
+                  window.level != .statusBar,
+                  !NSStringFromClass(type(of: window)).contains("StatusBarWindow"),
+                  !window.title.isEmpty else { return nil }
+            return window.title
+        }
+    }
+
     private func writeRuntimeReport(_ model: CompanionModel) {
-        let args = CommandLine.arguments
-        let markerIndex = args.firstIndex(of: "--runtime-report-id")
-        let marker = markerIndex.flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } ?? "manual"
         let report: [String: Any] = [
             "timestamp": ISO8601DateFormatter().string(from: Date()),
-            "reportID": marker, "processID": ProcessInfo.processInfo.processIdentifier,
+            "reportID": ProcessInfo.processInfo.visionDeskReportID, "processID": ProcessInfo.processInfo.processIdentifier,
             "bundleID": Bundle.main.bundleIdentifier ?? "",
-            "windows": NSApp.windows.filter { $0.isVisible }.map { $0.title },
+            "windows": Self.reportedWindows(),
             "displayCount": model.displays.count,
             "screenCaptureAllowed": model.screenPermission,
             "inputAllowed": model.inputPermission,
@@ -75,13 +106,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "controlEnabled": model.controlEnabled, "inputCount": model.inputCount,
             "videoEncoderCount": model.videoEncoderCount, "sendingH264": model.sendingH264,
             "framesSent": model.framesSent, "framesDropped": model.framesDropped,
+            "feedbackEnabled": model.feedbackEnabled, "decodeReceipts": model.videoReceipts,
+            "decodeRoundTripMS": model.decodeRoundTripMS as Any? ?? NSNull(),
+            "singleMessageClicks": model.singleMessageClicks, "pictureQuality": model.displayQuality.rawValue,
             "encodedFrameCounts": Dictionary(uniqueKeysWithValues: model.encodedFrameCounts.map { (String($0.key), $0.value) }),
             "remoteAccessEnabled": model.remoteConfiguration.enabled,
             // Whether a key is on screen, never the key itself.
             "pairingKeyVisible": !model.pairingKey.isEmpty,
             "remoteAddress": model.remoteConfiguration.address, "status": model.status,
             "restartPending": model.restartPending, "autoRecoveryArmed": model.autoRecoveryArmed,
-            "imageIntervalSeconds": model.imageInterval
+            "imageIntervalSeconds": model.imageInterval.isFinite ? (model.imageInterval as Any) : NSNull()
         ]
         let url = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("runtime-report.json")
         do {
@@ -90,7 +124,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } catch { NSLog("VisionDesk runtime report could not be saved: %@", error.localizedDescription) }
     }
 
-    func applicationWillTerminate(_ notification: Notification) { model?.stop(manual: false, headsetNotice: HeadsetNotice.quit) }
+    func applicationWillTerminate(_ notification: Notification) {
+        diagnosticsTask?.cancel(); diagnosticsTask = nil
+        model?.stop(manual: false, headsetNotice: HeadsetNotice.quit)
+    }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     /// A Dock click or a second launch. A remote host keeps running with its window closed, so
     /// this brings the companion window back instead of leaving nothing to click.
@@ -102,11 +139,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct VisionDeskMacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @StateObject private var model = CommandLine.arguments.contains("--capture-check")
+    @StateObject private var model = ProcessInfo.processInfo.usesIsolatedDiagnosticModel
         ? CaptureCheck.makeModel()
-        : CompanionModel(saveDisplaySelection: CompanionModel.persistDisplaySelection,
+        : CompanionModel(displayQuality: CompanionModel.loadDisplayQuality(),
+                         saveDisplayQuality: { CompanionModel.persistDisplayQuality($0) },
+                         targetFrameRate: CompanionModel.loadTargetFrameRate(),
+                         saveTargetFrameRate: { CompanionModel.persistTargetFrameRate($0) },
+                         saveDisplaySelection: CompanionModel.persistDisplaySelection,
                          resolveDisplaySelection: CompanionModel.resolveSavedDisplaySelection,
-                         lanConfiguration: .load(), remoteConfiguration: .load())
+                         displayIdentity: CompanionModel.displayIdentity,
+                         lanConfiguration: .load(), remoteConfiguration: .load(),
+                         allowClipboard: CompanionModel.loadAllowClipboard(),
+                         saveAllowClipboard: { CompanionModel.persistAllowClipboard($0) })
     var body: some Scene {
         // One window with a stable identity: opening it again raises or recreates this window and
         // never adds a second (see `CompanionWindowLifecycle`).
@@ -122,9 +166,9 @@ struct VisionDeskMacApp: App {
             // Enabled during a scheduled restart too, so the owner can retry without waiting.
             Button("Start Sharing") { model.start() }
                 .disabled(model.sharing || model.busy)
-            Text(model.connected ? "Headset connected" : model.sharing ? "Ready to connect" : model.status)
+            Text(model.connectionTitle)
             Button("Stop Input") { model.revoke() }.disabled(!model.controlEnabled)
-            Button("Stop Sharing") { model.stop() }
+            Button("Stop Sharing") { model.stopSharingByOwner() }.disabled(!model.canStopSharing)
             Button("Quit VisionDesk") { NSApp.terminate(nil) }
         }
     }
@@ -179,6 +223,7 @@ struct SetupCheckPanel: View {
                 HStack(spacing: 10) {
                     Image(systemName: readiness.status(of: .viewing).symbolName)
                         .font(.title3).foregroundStyle(readiness.status(of: .viewing).tint)
+                        .accessibilityHidden(true)
                     Text(readiness.headline).font(.headline)
                     Spacer(minLength: 0)
                 }
@@ -224,8 +269,8 @@ struct SetupCheckPanel: View {
             HStack(alignment: .firstTextBaseline, spacing: 9) {
                 Text("DO THIS NEXT").font(.caption2.bold())
                     .padding(.horizontal, 8).padding(.vertical, 4)
-                    .background(.yellow.opacity(0.18), in: Capsule())
-                    .foregroundStyle(.yellow)
+                    .background(.orange.opacity(0.18), in: Capsule())
+                    .foregroundStyle(.orange)
                 Text(action).font(.callout).textSelection(.enabled)
                 Spacer(minLength: 0)
             }
@@ -250,6 +295,7 @@ struct SetupCheckPanel: View {
     private func row(_ check: SetupCheck) -> some View {
         HStack(alignment: .top, spacing: 9) {
             Image(systemName: check.status.symbolName).foregroundStyle(check.status.tint).frame(width: 17)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 Text(check.title).font(.callout.weight(.semibold))
                 Text(check.detail).font(.caption).foregroundStyle(.secondary)
@@ -276,7 +322,7 @@ private extension SetupStatus {
         switch self {
         case .ready: return .green
         case .inProgress: return .cyan
-        case .actionNeeded: return .yellow
+        case .actionNeeded: return .orange
         case .inactive: return .secondary
         }
     }

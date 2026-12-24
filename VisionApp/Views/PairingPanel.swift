@@ -6,7 +6,7 @@ import SwiftUI
 /// A returning wearer sees the saved Mac and one Connect. Everyone else sees the Macs on this
 /// network: choose one, enter the key it shows, connect. Everything rarer — a Mac reached by
 /// address, forgetting the saved Mac, pairing a different one — is a step away and never beside
-/// the primary action. The content scrolls while the status line and the actions stay in view, so
+/// the primary action. The content scrolls while the actions stay in view, so
 /// the window's minimum size never hides the button that moves things forward.
 @MainActor
 struct PairingPanel: View {
@@ -15,7 +15,25 @@ struct PairingPanel: View {
 
     var body: some View {
         Group {
-            if let saved = model.rememberedMac, !isPairingAnotherMac {
+            if let name = model.temporaryReconnectName {
+                PanelLayout(model: model) {
+                    Text("Reconnect to \(name)").font(.title2.weight(.semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    Text("This pairing is temporary. You can retry it now or return to the Mac saved on this Vision Pro.")
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } actions: {
+                    Button("Back to saved Mac") {
+                        isPairingAnotherMac = false
+                        model.disconnect()
+                    }
+                    Spacer(minLength: 0)
+                    Button("Reconnect", action: model.reconnectNow)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!model.canReconnectNow)
+                        .accessibilityHint("Reconnects to \(name) with this session’s key.")
+                }
+            } else if let saved = model.rememberedMac, !isPairingAnotherMac {
                 SavedMacPanel(model: model, mac: saved) { isPairingAnotherMac = true }
             } else {
                 PairingForm(model: model, savedMacName: model.rememberedMac?.name) {
@@ -29,9 +47,8 @@ struct PairingPanel: View {
     }
 }
 
-/// Content that scrolls above a status line and an action row that never do. While a Mac is being
-/// dialled, or a retry is waiting, the actions are the ones that apply to that: Try Now when a
-/// retry is waiting, and Cancel.
+/// Keep the action row outside the scroller. Long failure messages and large type
+/// belong inside it so they cannot push the form or Cancel out of a small window.
 @MainActor
 private struct PanelLayout<Content: View, Actions: View>: View {
     @ObservedObject var model: DeskClientModel
@@ -46,11 +63,22 @@ private struct PanelLayout<Content: View, Actions: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            ScrollView {
-                content.frame(maxWidth: .infinity, alignment: .leading)
+            ScrollViewReader { reader in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        ConnectionStatusLine(model: model)
+                        content
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 4)
+                    .id("pairing-content")
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .onChange(of: model.connectionMessage) { _, message in
+                    if message != nil { reader.scrollTo("pairing-content", anchor: .top) }
+                }
             }
-            .scrollBounceBehavior(.basedOnSize)
-            ConnectionStatusLine(model: model)
+            Divider()
             HStack(spacing: 14) {
                 if model.isConnecting || model.isReconnecting {
                     Spacer(minLength: 0)
@@ -97,7 +125,7 @@ private struct SavedMacPanel: View {
                             .truncationMode(.middle)
                     }
                 }
-                Text("Saved on this Vision Pro, so it connects without a pairing key.")
+                Text("Open VisionDesk on your Mac and choose Start Sharing, then Connect here. Your pairing key is already saved on this Vision Pro.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if model.lastConnectionFailure != nil {
@@ -144,8 +172,10 @@ private struct PairingForm: View {
     let savedMacName: String?
     let backToSavedMac: () -> Void
     @FocusState private var focus: Field?
+    @Environment(\.scenePhase) private var scenePhase
     @State private var usesAddress = false
     @State private var isKeyVisible = false
+    @State private var isTogglingKeyVisibility = false
 
     private enum Field: Hashable { case address, key }
 
@@ -153,10 +183,22 @@ private struct PairingForm: View {
         PanelLayout(model: model) {
             VStack(alignment: .leading, spacing: 18) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(title).font(.title2.weight(.semibold))
+                    Text("Connect to your Mac").font(.title2.weight(.semibold))
+                        .accessibilityAddTraits(.isHeader)
                     Text(subtitle)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+                Picker("Connection method", selection: $usesAddress) {
+                    Text("Nearby").tag(false)
+                    Text("Connect by Address").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("connection-method")
+                .onChange(of: usesAddress) { _, byAddress in
+                    isTogglingKeyVisibility = false
+                    isKeyVisible = false
+                    focus = byAddress ? .address : nil
                 }
                 if usesAddress {
                     addressField
@@ -164,17 +206,14 @@ private struct PairingForm: View {
                     nearbyList
                 }
                 keyField
-                Button(switchTitle) {
-                    focus = nil
-                    usesAddress.toggle()
-                }
-                .font(.footnote)
-                .buttonStyle(.borderless)
-                .disabled(model.isConnecting)
             }
+            .disabled(model.isConnecting || model.isReconnecting)
         } actions: {
             if let savedMacName {
-                Button(action: backToSavedMac) {
+                Button {
+                    model.pairingCode = ""
+                    backToSavedMac()
+                } label: {
                     Label("Saved Mac", systemImage: "chevron.backward")
                 }
                 .accessibilityLabel("Back to \(savedMacName)")
@@ -183,7 +222,12 @@ private struct PairingForm: View {
             if savedMacName == nil, model.canReconnectNow {
                 // The retries gave up, but that Mac and its key are still known, so bringing it
                 // back needs no key and no address.
-                Button("Reconnect", action: model.reconnectNow)
+                Button("Reconnect") {
+                    isTogglingKeyVisibility = false
+                    isKeyVisible = false
+                    focus = nil
+                    model.reconnectNow()
+                }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
                     .accessibilityHint("Dials \(SessionCopy.macName(model.connectedName)) again without asking for a pairing key.")
@@ -197,25 +241,62 @@ private struct PairingForm: View {
                     .disabled(!canConnect)
             }
         }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
+                isTogglingKeyVisibility = false
+                isKeyVisible = false
+                focus = nil
+            }
+        }
         .onChange(of: model.pairingCode.isEmpty) { _, isEmpty in
             // The key is cleared once a connection is made, and is never left revealed for the next.
-            if isEmpty { isKeyVisible = false }
+            if isEmpty {
+                isTogglingKeyVisibility = false
+                isKeyVisible = false
+            }
+        }
+        .onChange(of: model.selectedPeerID) { _, _ in
+            isTogglingKeyVisibility = false
+            isKeyVisible = false
+        }
+        .onChange(of: model.isConnecting || model.isReconnecting) { _, busy in
+            if busy {
+                isTogglingKeyVisibility = false
+                isKeyVisible = false
+                focus = nil
+            }
+        }
+        .onChange(of: focus) { previous, current in
+            if current == .address {
+                isTogglingKeyVisibility = false
+                isKeyVisible = false
+            } else if previous == .key, current != .key {
+                if isTogglingKeyVisibility {
+                    isTogglingKeyVisibility = false
+                    focus = .key
+                } else {
+                    isKeyVisible = false
+                }
+            }
+        }
+        .onDisappear {
+            isTogglingKeyVisibility = false
+            isKeyVisible = false
         }
     }
 
-    private var title: String { usesAddress ? "Connect by address" : "Connect to your Mac" }
-
     private var subtitle: String {
         usesAddress
-            ? "For a Mac on another network, reached over a VPN such as Tailscale."
-            : "Choose your Mac, then enter the pairing key it shows."
+            ? "Enter the host name or IP and pairing key shown in VisionDesk on your Mac."
+            : "Choose a nearby Mac, then enter its pairing key."
     }
-
-    private var switchTitle: String { usesAddress ? "Back to Macs on This Network" : "Connect by Address" }
 
     private var canConnect: Bool { usesAddress ? model.canConnectDirectly : model.canConnect }
 
     private func connect() {
+        guard !model.isConnecting, !model.isReconnecting else { return }
+        isTogglingKeyVisibility = false
+        isKeyVisible = false
         focus = nil
         if usesAddress {
             model.connectDirectly()
@@ -265,7 +346,7 @@ private struct PairingForm: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .padding(18)
+        .padding(14)
         .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 17))
     }
 
@@ -298,8 +379,10 @@ private struct PairingForm: View {
 
     private var addressField: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Mac address").font(.subheadline.weight(.medium))
+            Text("Host name or IP address").font(.subheadline.weight(.medium))
             TextField("100.64.0.42 or mac-studio.tailnet.ts.net", text: $model.directAddress)
+                .accessibilityLabel("Mac host name or IP address")
+                .accessibilityIdentifier("mac-address")
                 .textContentType(.URL)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -322,14 +405,17 @@ private struct PairingForm: View {
             Label("Will connect to \(parsed.formatted)", systemImage: "checkmark.circle")
                 .font(.footnote)
                 .foregroundStyle(.green)
+                .fixedSize(horizontal: false, vertical: true)
         } else if !model.directAddress.isEmpty {
             Label("Not a usable address yet. A name or IP, with an optional :port.", systemImage: "exclamationmark.circle")
                 .font(.footnote)
                 .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
         } else {
             Text("Uses port \(String(RemoteMacAddress.defaultPort)) unless you add another one.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -344,11 +430,12 @@ private struct PairingForm: View {
             HStack(spacing: 10) {
                 Group {
                     if isKeyVisible {
-                        TextField("Shown in VisionDesk on your Mac", text: $model.pairingCode)
+                        TextField("32-character key", text: $model.pairingCode)
                     } else {
-                        SecureField("Shown in VisionDesk on your Mac", text: $model.pairingCode)
+                        SecureField("32-character key", text: $model.pairingCode)
                     }
                 }
+                .privacySensitive()
                 .textContentType(.password)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -359,15 +446,30 @@ private struct PairingForm: View {
                 .onSubmit(connect)
                 .disabled(model.isConnecting)
                 .accessibilityLabel("Pairing key")
+                .accessibilityIdentifier("pairing-key")
                 Button {
+                    let wasFocused = focus == .key
+                    isTogglingKeyVisibility = wasFocused
                     isKeyVisible.toggle()
+                    if wasFocused {
+                        Task { @MainActor in
+                            await Task.yield()
+                            if isTogglingKeyVisibility {
+                                isTogglingKeyVisibility = false
+                                focus = .key
+                            }
+                        }
+                    }
                 } label: {
                     Image(systemName: isKeyVisible ? "eye.slash" : "eye")
                 }
+                .disabled(model.pairingCode.isEmpty)
                 .accessibilityLabel(isKeyVisible ? "Hide pairing key" : "Show pairing key")
                 .help(isKeyVisible ? "Hide pairing key" : "Show pairing key")
             }
-            Label(SessionCopy.keyEntryHint(entry), systemImage: Self.symbol(for: entry))
+            Label(entry == .complete && !usesAddress && model.selectedPeerID == nil
+                  ? "Key complete. Select a nearby Mac or connect by address."
+                  : SessionCopy.keyEntryHint(entry), systemImage: Self.symbol(for: entry))
                 .font(.footnote)
                 .foregroundStyle(Self.tint(for: entry))
                 .fixedSize(horizontal: false, vertical: true)

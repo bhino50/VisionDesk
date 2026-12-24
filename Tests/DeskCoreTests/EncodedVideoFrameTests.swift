@@ -101,6 +101,11 @@ final class EncodedVideoFrameTests: XCTestCase {
         XCTAssertFalse(keyframe(payload: predictedPayload).isValid)
     }
 
+    func testKeyframeCannotMixPredictedAndIDRSlicesInOneAccessUnit() {
+        XCTAssertFalse(keyframe(payload: idrPayload + predictedPayload).isValid)
+        XCTAssertFalse(keyframe(payload: predictedPayload + idrPayload).isValid)
+    }
+
     func testParameterSetsHoldingTheWrongNALTypeAreRejected() {
         XCTAssertFalse(keyframe(sps: pps).isValid, "a PPS in the SPS slot must not pass")
         XCTAssertFalse(keyframe(pps: sps).isValid, "an SPS in the PPS slot must not pass")

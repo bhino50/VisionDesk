@@ -54,4 +54,36 @@ final class DisplayWindowGeometryTests: XCTestCase {
             XCTAssertNil(DisplayGeometry.windowSizing(image: image))
         }
     }
+
+    func testPreviewAndNativeWindowShowTheSameAspect() {
+        for image in [CGSize(width: 1080, height: 1920), CGSize(width: 5120, height: 1440)] {
+            let aspect = DisplayGeometry.previewAspectRatio(image: image)
+            XCTAssertEqual(aspect, image.width / image.height, accuracy: 0.0001)
+        }
+        XCTAssertEqual(DisplayGeometry.previewAspectRatio(image: .zero), 1.6)
+    }
+
+    func testMixedOverviewGridKeepsBothPicturesVisibleAndLargeTilesBounded() {
+        let portrait = CGSize(width: 1080, height: 1920)
+        let landscape = CGSize(width: 1920, height: 1080)
+        let wide = CGSize(width: 5120, height: 1440)
+        for image in [portrait, landscape, wide] {
+            XCTAssertEqual(DisplayGeometry.tileAspectRatio(image: image, large: false), 16.0 / 9)
+        }
+        XCTAssertEqual(DisplayGeometry.tileAspectRatio(image: portrait, large: true), 1.25)
+        XCTAssertEqual(DisplayGeometry.tileAspectRatio(image: wide, large: true), 2.4)
+        XCTAssertEqual(DisplayGeometry.tileAspectRatio(image: landscape, large: true), 16.0 / 9)
+    }
+
+    func testOnlyRelativePointerRetainsTravelOutsideThePicture() throws {
+        let size = CGSize(width: 800, height: 600), image = CGSize(width: 800, height: 400)
+        let location = CGPoint(x: 900, y: 50)
+        XCTAssertNil(DisplayGeometry.normalized(location, in: size, image: image))
+        for mode in ScreenInteractionMode.allCases {
+            let point = try XCTUnwrap(ScreenGesturePolicy.gesturePoint(location, in: size, image: image, mode: mode))
+            XCTAssertEqual(point, mode == .pointer ? CGPoint(x: 1.125, y: -0.125) : CGPoint(x: 1, y: 0))
+            XCTAssertNil(ScreenGesturePolicy.gesturePoint(CGPoint(x: CGFloat.nan, y: 0),
+                                                         in: size, image: image, mode: mode))
+        }
+    }
 }

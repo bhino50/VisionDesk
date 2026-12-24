@@ -42,6 +42,19 @@ func runInputMappingChecks(_ runner: CheckRunner) async {
         send("leftDown", 0.6, id: 2); send("move", 0.7, id: 2); send("leftUp", 0.6, id: 2)
         click(0.6, id: 2)
         runner.expectEqual(latestCount(), 1, "drag out and back cannot become a later double-click")
+        output.release()
+        events.removeAll()
+        send("primaryClick")
+        stamp += NSEvent.doubleClickInterval / 3
+        send("primaryClick")
+        runner.expectEqual(events.map(\.type), [.mouseMoved, .leftMouseDown, .leftMouseUp, .mouseMoved, .leftMouseDown, .leftMouseUp],
+                           "each independent click has a complete native pair")
+        runner.expectEqual(latestCount(), 2, "independent single-message taps retain native double-click behavior")
+        send("leftDown")
+        let before = events.count
+        send("primaryClick")
+        runner.expectEqual(events.count, before, "a click cannot interrupt a held drag")
+        send("leftUp")
         output.release(); send("doubleClick")
         runner.expectEqual(events.suffix(4).map { $0.getIntegerValueField(.mouseEventClickState) }, [1, 1, 2, 2], "explicit double-click remains intact")
     }
@@ -133,11 +146,37 @@ func runInputMappingChecks(_ runner: CheckRunner) async {
     }
 
     await runner.check("Every protocol key has a Mac key mapping") {
+        runner.expect(
+            Set(InputOutput.keys.keys).isSuperset(of: DeskMessage.allSupportedKeys),
+            "the Mac key table must cover every key in DeskMessage.allSupportedKeys"
+        )
         runner.expectEqual(
             Set(InputOutput.keys.keys),
-            DeskMessage.supportedKeys,
+            DeskMessage.allSupportedKeys,
             "the Mac key table and the accepted protocol keys must match exactly"
         )
+        let systemShortcuts: [(String, CGKeyCode, CGEventFlags)] = [
+            ("cmd+tab", 48, .maskCommand),
+            ("cmd+shift+tab", 48, [.maskCommand, .maskShift]),
+            ("cmd+w", 13, .maskCommand),
+            ("cmd+t", 17, .maskCommand),
+            ("cmd+r", 15, .maskCommand),
+            ("cmd+l", 37, .maskCommand),
+            ("cmd+equal", 24, .maskCommand),
+            ("cmd+minus", 27, .maskCommand),
+            ("cmd+0", 29, .maskCommand),
+            ("ctrl+up", 126, [.maskControl, .maskSecondaryFn]),
+            ("ctrl+left", 123, [.maskControl, .maskSecondaryFn]),
+            ("ctrl+right", 124, [.maskControl, .maskSecondaryFn])
+        ]
+        for (name, code, flags) in systemShortcuts {
+            guard let mapping = InputOutput.keys[name] else {
+                runner.expect(false, "missing Mac key mapping for \(name)")
+                continue
+            }
+            runner.expectEqual(mapping.0, code, "\(name) virtual keycode")
+            runner.expectEqual(mapping.1, flags, "\(name) modifier flags")
+        }
     }
 
     await runner.check("Negative origin and Retina scale map through points, not pixels") {
@@ -167,7 +206,7 @@ func runInputMappingChecks(_ runner: CheckRunner) async {
     }
 
     await runner.check("Live display corners map inside the display's own bounds") {
-        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
         model.refreshInventory()
         guard let info = model.displays.first else {
             runner.expect(false, "no live display available for mapping")
@@ -316,6 +355,109 @@ func runInputMappingChecks(_ runner: CheckRunner) async {
         probe.canPostEvents = false
         runner.expect(!cache.isAllowed(), "a backwards reading must re-ask, not hold the old answer")
         runner.expectEqual(probe.preflights, 2, "the backwards reading forces one more preflight")
+    }
+
+    await runner.check("Letter shortcuts resolve through the active keyboard layout map instead of fixed ANSI codes") {
+        let azerty = InputOutput.buildLetterKeyCodes { code in
+            switch code {
+            case 0: return "q"
+            case 1: return "s"
+            case 3: return "f"
+            case 6: return "w"
+            case 7: return "x"
+            case 8: return "c"
+            case 9: return "v"
+            case 12: return "A"
+            case 13: return "z"
+            case 50: return "é"
+            case 51: return "ab"
+            default: return nil
+            }
+        }
+        runner.expectEqual(InputOutput.resolvedKeyCode(for: "cmd+a", fallback: 0, letterKeyCodes: azerty), 12, "AZERTY cmd+a maps to keycode 12, not Q")
+        runner.expectEqual(InputOutput.resolvedKeyCode(for: "cmd+z", fallback: 6, letterKeyCodes: azerty), 13, "AZERTY cmd+z maps to keycode 13, not W")
+        runner.expectEqual(InputOutput.resolvedKeyCode(for: "cmd+shift+z", fallback: 6, letterKeyCodes: azerty), 13, "AZERTY cmd+shift+z maps to keycode 13")
+        runner.expectEqual(InputOutput.resolvedKeyCode(for: "cmd+w", fallback: 13, letterKeyCodes: azerty), 6, "AZERTY cmd+w maps to keycode 6, not Z")
+        runner.expectEqual(InputOutput.resolvedKeyCode(for: "return", fallback: 36, letterKeyCodes: azerty), 36, "layout-independent return keeps fallback")
+        runner.expectEqual(InputOutput.resolvedKeyCode(for: "cmd+space", fallback: 49, letterKeyCodes: azerty), 49, "cmd+space keeps fallback")
+        runner.expectEqual(InputOutput.resolvedKeyCode(for: "left", fallback: 123, letterKeyCodes: azerty), 123, "arrow keys keep fallback")
+
+        let dvorak: [Character: CGKeyCode] = [
+            "x": 11, "c": 34, "v": 47, "s": 41, "f": 16, "z": 44, "a": 0,
+            "w": 43, "t": 40, "r": 31, "l": 35
+        ]
+        runner.expectEqual(InputOutput.resolvedKeyCode(for: "cmd+x", fallback: 7, letterKeyCodes: dvorak), 11, "Dvorak cmd+x maps to keycode 11, not Q")
+        runner.expectEqual(InputOutput.resolvedKeyCode(for: "cmd+w", fallback: 13, letterKeyCodes: dvorak), 43, "Dvorak cmd+w maps to keycode 43")
+        runner.expectEqual(InputOutput.resolvedKeyCode(for: "cmd+t", fallback: 17, letterKeyCodes: dvorak), 40, "Dvorak cmd+t maps to keycode 40")
+        runner.expectEqual(InputOutput.resolvedKeyCode(for: "cmd+r", fallback: 15, letterKeyCodes: dvorak), 31, "Dvorak cmd+r maps to keycode 31")
+        runner.expectEqual(InputOutput.resolvedKeyCode(for: "cmd+l", fallback: 37, letterKeyCodes: dvorak), 35, "Dvorak cmd+l maps to keycode 35")
+        let qwertz: [Character: CGKeyCode] = ["z": 16, "y": 6]
+        runner.expectEqual(InputOutput.resolvedKeyCode(for: "cmd+z", fallback: 6, letterKeyCodes: qwertz), 16, "QWERTZ cmd+z maps to keycode 16")
+        runner.expectEqual(InputOutput.resolvedKeyCode(for: "cmd+a", fallback: 0, letterKeyCodes: qwertz), 0, "missing letter falls back to ANSI code")
+        runner.expect(azerty["é"] == nil && azerty.count == 9, "non-ASCII and multi-scalar translations are ignored")
+
+        // Keycodes 69, 78 and 81 are the number pad, which every layout has.
+        @MainActor func symbols(_ main: [CGKeyCode: String]) -> [Character: CGKeyCode] {
+            InputOutput.buildLetterKeyCodes { main[$0] ?? [69: "+", 78: "-", 81: "="][$0] }
+        }
+        for (layout, map, zoomIn, zoomOut) in [
+            ("US", symbols([24: "=", 27: "-"]), CGKeyCode(24), CGKeyCode(27)),
+            ("French", symbols([24: "-", 27: ")", 44: "="]), 44, 24),
+            ("German", symbols([24: "´", 27: "ß", 30: "+", 44: "-"]), 30, 44),
+            ("unknown", [:], 24, 27)
+        ] {
+            runner.expectEqual(InputOutput.resolvedKeyCode(for: "cmd+equal", fallback: 24, letterKeyCodes: map), zoomIn, "\(layout) Zoom In")
+            runner.expectEqual(InputOutput.resolvedKeyCode(for: "cmd+minus", fallback: 27, letterKeyCodes: map), zoomOut, "\(layout) Zoom Out")
+        }
+    }
+
+    await runner.check("InputOutput rejects non-input messages and degenerate bounds, and clears held drags on leftUp failure") {
+        runner.expect(InputOutput.point(x: 0.5, y: 0.5, in: .zero) == nil, "zero bounds cannot map to (0, 0)")
+        runner.expect(InputOutput.point(x: 0.5, y: 0.5, in: CGRect(x: 0, y: 0, width: -10, height: 100)) == nil, "negative width rejected")
+        runner.expect(InputOutput.point(x: 0.5, y: 0.5, in: CGRect(x: 0, y: 0, width: 100, height: -10)) == nil, "negative height rejected")
+        runner.expect(InputOutput.point(x: 0.5, y: 0.5, in: CGRect(x: 0, y: 0, width: 100, height: 0)) == nil, "zero height rejected")
+        runner.expect(InputOutput.point(x: 0.5, y: 0.5, in: .null) == nil, "null rect rejected")
+        runner.expect(InputOutput.point(x: 0.5, y: 0.5, in: .infinite) == nil, "infinite rect rejected")
+        runner.expect(InputOutput.point(x: 0.5, y: 0.5, in: CGRect(x: CGFloat.nan, y: 0, width: 100, height: 100)) == nil, "NaN origin rejected")
+        runner.expect(!InputOutput.isOnlineDisplay(kCGNullDirectDisplay), "null display ID is not online")
+        runner.expect(!InputOutput.isOnlineDisplay(UInt32.max), "invalid display ID is not online")
+        runner.expect(InputOutput.isOnlineDisplay(CGMainDisplayID()), "main display is online")
+
+        let probe = InputPermissionFakes()
+        var currentBounds: CGRect? = CGRect(x: 0, y: 0, width: 1000, height: 1000)
+        var events: [CGEvent] = []
+        let output = InputOutput(permission: probe.makeCache(), eventSink: { events.append($0) },
+                                 displayBounds: { _ in currentBounds }, uptime: { probe.clock })
+
+        runner.expectEqual(output.apply(DeskMessage(kind: "keyframe", displayID: 1)), .rejected, "non-input message is rejected")
+        runner.expect(events.isEmpty, "non-input message posts no events")
+
+        currentBounds = .zero
+        runner.expectEqual(output.apply(DeskMessage(kind: "input", displayID: 1, x: 0.5, y: 0.5, action: "move")), .rejected, "zero bounds move is rejected")
+        runner.expect(events.isEmpty, "zero bounds move posts no events")
+
+        currentBounds = CGRect(x: 0, y: 0, width: 1000, height: 1000)
+        runner.expectEqual(output.apply(DeskMessage(kind: "input", displayID: 1, x: 0.5, y: 0.5, action: "leftDown")), .posted, "start drag")
+        currentBounds = nil
+        let beforeOfflineUp = events.count
+        runner.expectEqual(output.apply(DeskMessage(kind: "input", displayID: 1, x: 0.5, y: 0.5, action: "leftUp")), .rejected, "leftUp reports rejected when display vanished")
+        runner.expectEqual(events.count, beforeOfflineUp + 1, "still posts safety leftMouseUp while permitted")
+        runner.expectEqual(events.last?.type, .leftMouseUp, "posted event is leftMouseUp")
+        runner.expect(output.dragStarted == nil, "drag hold cleared after offline leftUp")
+
+        currentBounds = CGRect(x: 0, y: 0, width: 1000, height: 1000)
+        runner.expectEqual(output.apply(DeskMessage(kind: "input", displayID: 1, x: 0.5, y: 0.5, action: "leftUp")), .rejected, "repeated leftUp stays rejected")
+        runner.expectEqual(events.count, beforeOfflineUp + 1, "repeated leftUp posts nothing extra")
+
+        runner.expectEqual(output.apply(DeskMessage(kind: "input", displayID: 1, x: 0.5, y: 0.5, action: "leftDown")), .posted, "fresh drag starts cleanly")
+        probe.isTrusted = false
+        let beforeUntrustedUp = events.count
+        runner.expectEqual(output.apply(DeskMessage(kind: "input", displayID: 1, x: 0.5, y: 0.5, action: "leftUp")), .rejected, "untrusted leftUp rejected")
+        runner.expectEqual(events.count, beforeUntrustedUp, "untrusted leftUp posts no event")
+        runner.expect(output.dragStarted == nil, "untrusted leftUp clears held drag state")
+        probe.isTrusted = true
+        runner.expectEqual(output.apply(DeskMessage(kind: "input", displayID: 1, x: 0.5, y: 0.5, action: "leftUp")), .rejected, "restored trust sees no stale hold")
+        runner.expectEqual(events.count, beforeUntrustedUp, "no stale leftMouseUp after trust returns")
     }
 }
 

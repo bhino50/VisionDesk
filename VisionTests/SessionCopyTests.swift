@@ -79,6 +79,18 @@ final class SessionCopyTests: XCTestCase {
                        "To use your Mac from here, enable control in VisionDesk on your Mac.")
     }
 
+    func testGestureTestingNeverClaimsRealControlOrMasksStop() {
+        func summary(enabled: Bool = true, stopped: Bool = false) -> SessionCopy.ControlSummary {
+            SessionCopy.controlSummary(isControlEnabled: enabled, isStopPending: stopped,
+                                       isMacResponsive: true, macStatus: "", testMode: true)
+        }
+        XCTAssertEqual(summary().title, "Testing gestures")
+        XCTAssertEqual(summary().action, .stopControl)
+        XCTAssertTrue(summary().detail.contains("without moving the pointer"))
+        XCTAssertEqual(summary(enabled: false).action, .none)
+        XCTAssertEqual(summary(stopped: true).title, "Control stopped")
+    }
+
     func testTheKeyboardSaysWhyItIsPaused() {
         XCTAssertEqual(SessionCopy.keyboardPaused(isWindowActive: false, canControlMac: true, isMacResponsive: true),
                        "Keyboard paused while this window isn't active.")
@@ -106,7 +118,7 @@ final class SessionCopyTests: XCTestCase {
             SessionCopy.notRespondingDetail(seconds: 5, willRecover: false, canReconnect: false),
             "Nothing has arrived from your Mac for 5 s. If it went to sleep or left the network, disconnect and pair again."
         )
-        for odd: TimeInterval in [-3, -.infinity, .infinity, .nan] {
+        for odd: TimeInterval in [-3, -.infinity, .infinity, .nan, .greatestFiniteMagnitude, -.greatestFiniteMagnitude] {
             XCTAssertTrue(SessionCopy.notRespondingDetail(seconds: odd, willRecover: false, canReconnect: false)
                 .hasPrefix("Nothing has arrived from your Mac for 0 s."), "\(odd)")
         }

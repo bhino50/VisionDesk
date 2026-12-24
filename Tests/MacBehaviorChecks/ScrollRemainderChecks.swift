@@ -2,6 +2,19 @@ import Foundation
 
 @MainActor
 func runScrollRemainderChecks(_ runner: CheckRunner) async {
+    await runner.check("Scrolling one axis keeps the other stationary after half-pixel input") {
+        for half in [0.5, -0.5] {
+            var scroll = ScrollRemainder()
+            let first = scroll.take(x: half, y: 0)
+            runner.expectEqual(first.x, Int32(half.rounded()), "preserve the first rounded pixel")
+            for _ in 0..<5 {
+                let vertical = scroll.take(x: 0, y: 1)
+                runner.expectEqual(vertical.x, 0, "a stationary axis must not drift")
+                runner.expectEqual(vertical.y, 1, "the moving axis must still scroll")
+            }
+            runner.expectEqual(scroll.take(x: half, y: 0).x, 0, "preserve the held fraction")
+        }
+    }
     await runner.check("Small scroll deltas accumulate rather than disappear") {
         var scroll = ScrollRemainder()
         var totalX = 0, totalY = 0

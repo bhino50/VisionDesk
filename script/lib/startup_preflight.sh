@@ -76,6 +76,24 @@ visiondesk_read_signing_identity() {
     printf '%s\n' "$identity"
 }
 
+# Reads one optional private build setting, or the public default when none is configured.
+#
+# Usage: visiondesk_local_setting <settings-file> <default>
+#
+# Files live in the ignored config/ folder, so an installed app can keep the identity macOS
+# already granted permissions to without putting that identity in the shared source.
+visiondesk_local_setting() {
+    local settings_file="$1" value="$2"
+    if [[ -f "$settings_file" ]]; then
+        value="$(<"$settings_file")"
+        value="${value//$'\r'/}"
+        if [[ "$value" =~ ^[[:space:]]*(.*[^[:space:]])?[[:space:]]*$ ]]; then
+            value="${BASH_REMATCH[1]}"
+        fi
+    fi
+    printf '%s\n' "$value"
+}
+
 # Releases a staging directory at script exit.
 #
 # Usage: visiondesk_release_staging <staging-dir> <staged-bundle> [exit-status] [verified]

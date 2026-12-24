@@ -80,8 +80,8 @@ public struct EncodedVideoFrame: Codable, Equatable, Sendable {
         guard let sps, let pps,
               Self.isParameterSet(sps, type: Self.nalTypeSequenceParameterSet),
               Self.isParameterSet(pps, type: Self.nalTypePictureParameterSet) else { return false }
-        // A frame may only claim to be a keyframe if it actually carries an IDR picture.
-        return types.contains(Self.nalTypeIDRSlice)
+        // A single IDR picture can contain multiple slices, all of which must be IDR.
+        return types.contains(Self.nalTypeIDRSlice) && !types.contains(Self.nalTypeNonIDRSlice)
     }
 
     /// Walks the AVCC length prefixes and returns one NAL unit type per unit, or nil when the

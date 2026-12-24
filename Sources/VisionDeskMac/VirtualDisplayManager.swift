@@ -13,9 +13,32 @@ extension VDVirtualDisplay: VirtualDisplayHandle {}
 struct VirtualDisplayBackend {
     let isSupported: Bool
     let create: @MainActor (String) throws -> any VirtualDisplayHandle
+    let createWithPreset: (@MainActor (String, VirtualDisplayManager.Preset, Double) throws -> any VirtualDisplayHandle)?
+
+    init(
+        isSupported: Bool,
+        create: @escaping @MainActor (String) throws -> any VirtualDisplayHandle,
+        createWithPreset: (@MainActor (String, VirtualDisplayManager.Preset, Double) throws -> any VirtualDisplayHandle)? = nil
+    ) {
+        self.isSupported = isSupported
+        self.create = create
+        self.createWithPreset = createWithPreset
+    }
 
     static var native: Self {
-        Self(isSupported: VDVirtualDisplay.isSupported(), create: { try VDVirtualDisplay(name: $0) })
+        Self(
+            isSupported: VDVirtualDisplay.isSupported(),
+            create: { try VDVirtualDisplay(name: $0) },
+            createWithPreset: { name, preset, refreshRate in
+                try VDVirtualDisplay(
+                    name: name,
+                    width: preset.width,
+                    height: preset.height,
+                    refreshRate: refreshRate,
+                    hiDPI: preset.hiDPI
+                )
+            }
+        )
     }
 }
 
@@ -24,9 +47,66 @@ struct VirtualDisplayBackend {
 /// for guaranteed compatibility. Attached displays work without this backend.
 @MainActor
 final class VirtualDisplayManager: NSObject, ObservableObject {
-    struct Desktop: Identifiable, Equatable {
+    enum Preset: String, CaseIterable, Identifiable, Equatable, Sendable {
+        case hd1080
+        case qhd1440
+        case ultrawide
+        case portrait1440
+        case retina4K
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .hd1080: return "1080p HD"
+            case .qhd1440: return "1440p QHD"
+            case .ultrawide: return "Ultrawide"
+            case .portrait1440: return "Portrait 1440p"
+            case .retina4K: return "4K Retina"
+            }
+        }
+
+        var width: UInt32 {
+            switch self {
+            case .hd1080: return 1920
+            case .qhd1440: return 2560
+            case .ultrawide: return 3440
+            case .portrait1440: return 1440
+            case .retina4K: return 1920
+            }
+        }
+
+        var height: UInt32 {
+            switch self {
+            case .hd1080: return 1080
+            case .qhd1440: return 1440
+            case .ultrawide: return 1440
+            case .portrait1440: return 2560
+            case .retina4K: return 1080
+            }
+        }
+
+        var hiDPI: Bool { self == .retina4K }
+
+        var summary: String { "\(width) × \(height)\(hiDPI ? " HiDPI" : "")" }
+    }
+
+    struct Desktop: Identifiable, Equatable, Sendable {
         let id: UInt32
         let name: String
+        let width: UInt32
+        let height: UInt32
+        let hiDPI: Bool
+
+        init(id: UInt32, name: String, width: UInt32 = 1920, height: UInt32 = 1080, hiDPI: Bool = false) {
+            self.id = id
+            self.name = name
+            self.width = width
+            self.height = height
+            self.hiDPI = hiDPI
+        }
+
+        var summary: String { "\(width) × \(height)\(hiDPI ? " HiDPI" : "")" }
     }
 
     static let maximumDesktopCount = 3
@@ -48,7 +128,7 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
 
     /// Returns the CoreGraphics ID, which joins the normal capture inventory.
     @discardableResult
-    func create() -> UInt32? {
+    func create(preset: Preset = .hd1080, refreshRate: Double = 60) -> UInt32? {
         errorMessage = nil
         guard isSupported else {
             errorMessage = "Extra desktops are unavailable on this version of macOS."
@@ -62,7 +142,12 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
         let number = (1...Self.maximumDesktopCount).first { !usedNames.contains("VisionDesk Desktop \($0)") } ?? 1
         let name = "VisionDesk Desktop \(number)"
         do {
-            let handle = try backend.create(name)
+            let handle: any VirtualDisplayHandle
+            if let createWithPreset = backend.createWithPreset {
+                handle = try createWithPreset(name, preset, refreshRate)
+            } else {
+                handle = try backend.create(name)
+            }
             let id = handle.displayID
             guard id != 0, handles[id] == nil else {
                 handle.invalidate()
@@ -70,7 +155,7 @@ final class VirtualDisplayManager: NSObject, ObservableObject {
                 return nil
             }
             handles[id] = handle
-            desktops.append(Desktop(id: id, name: name))
+            desktops.append(Desktop(id: id, name: name, width: preset.width, height: preset.height, hiDPI: preset.hiDPI))
             return id
         } catch {
             errorMessage = error.localizedDescription

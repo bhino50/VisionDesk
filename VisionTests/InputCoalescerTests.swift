@@ -16,6 +16,10 @@ final class InputCoalescerTests: XCTestCase {
 
     // MARK: Pointer movement
 
+    func testIntervalIsOneHundredTwentyHertz() {
+        XCTAssertEqual(InputCoalescer.interval, 1.0 / 120.0)
+    }
+
     func testFirstMovementIsImmediateAndTheNextOneInsideTheWindowIsHeld() {
         var coalescer = InputCoalescer()
         XCTAssertEqual(coalescer.offer(move: point(0.1), displayID: display, now: 100), .now,
@@ -145,7 +149,7 @@ final class InputCoalescerTests: XCTestCase {
         }
         XCTAssertEqual(owed, -InputCoalescer.scrollBudget, accuracy: 1e-9,
                        "Summing finite deltas without a cap is how an owed total runs away.")
-        XCTAssertEqual(flushes, 4, "The budget drains in four messages, about 67 ms.")
+        XCTAssertEqual(flushes, 4, "The budget drains in four messages, about 33 ms.")
         XCTAssertFalse(coalescer.hasPendingInput)
     }
 
@@ -251,19 +255,19 @@ final class InputCoalescerTests: XCTestCase {
         XCTAssertEqual(coalescer.offer(move: point(0.4), displayID: display, now: .nan), .now)
     }
 
-    func testTheSendRateStaysInsideSixtyHertzAcrossASecondOfNinetyHertzInput() {
+    func testTheSendRateStaysInsideOneHundredTwentyHertzAcrossASecondOfTwoHundredFortyHertzInput() {
         var coalescer = InputCoalescer()
         var sends = 0
         var due: TimeInterval?
-        // One second of reports at 90 Hz, each a new position, flushed exactly when the
+        // One second of reports at 240 Hz, each a new position, flushed exactly when the
         // schedule said to — which is what the model's single flush task does.
-        for frame in 0..<90 {
-            let now = Double(frame) / 90
+        for frame in 0..<240 {
+            let now = Double(frame) / 240
             if let due, now >= due {
                 if coalescer.flush(now: due).move != nil { sends += 1 }
             }
             if let pending = due, now >= pending { due = nil }
-            switch coalescer.offer(move: point(Double(frame) / 90), displayID: display, now: now) {
+            switch coalescer.offer(move: point(Double(frame) / 240), displayID: display, now: now) {
             case .now:
                 if coalescer.flush(now: now).move != nil { sends += 1 }
             case .after(let wait):
@@ -272,8 +276,21 @@ final class InputCoalescerTests: XCTestCase {
                 break
             }
         }
-        XCTAssertLessThanOrEqual(sends, 61, "A second of pointing may not put more than 60 Hz on the wire.")
-        XCTAssertGreaterThan(sends, 30, "Coalescing has to pass movement through, not swallow it.")
+        XCTAssertLessThanOrEqual(sends, 121, "A second of pointing may not put more than 120 Hz on the wire.")
+        XCTAssertGreaterThan(sends, 60, "Coalescing has to pass movement through, not swallow it.")
+    }
+
+    func testDiscardForDisplayClearsOnlyThatDisplayAndDeduplicationHistory() {
+        var coalescer = InputCoalescer()
+        _ = coalescer.offer(move: point(0.2), displayID: 1, now: 100)
+        _ = coalescer.flush(now: 100)
+        _ = coalescer.offer(move: point(0.3), displayID: 1, now: 100.001)
+        _ = coalescer.offer(scrollX: 0, scrollY: -100, displayID: 1, now: 100.001)
+        coalescer.discard(displayID: 2)
+        XCTAssertTrue(coalescer.hasPendingInput)
+        coalescer.discard(displayID: 1)
+        XCTAssertFalse(coalescer.hasPendingInput)
+        XCTAssertEqual(coalescer.offer(move: point(0.2), displayID: 1, now: 100 + window), .now)
     }
 
     private func point(_ x: Double) -> CGPoint { CGPoint(x: x, y: 0.5) }

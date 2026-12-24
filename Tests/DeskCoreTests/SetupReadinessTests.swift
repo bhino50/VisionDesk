@@ -118,7 +118,9 @@ final class SetupReadinessTests: XCTestCase {
         var state = snapshot(accessibility: false, sharing: true, connected: true, testMode: true)
         var readiness = SetupReadiness(snapshot: state)
         XCTAssertEqual(readiness.accessibility.status, .inactive)
-        XCTAssertNotNil(readiness.accessibility.nextStep)
+        XCTAssertEqual(readiness.accessibility.nextStep,
+                       "To control the Mac, turn off Test mode in Diagnostics, then choose Allow Accessibility.",
+                       "The permission button is hidden during gesture testing.")
         XCTAssertEqual(readiness.primaryNextStep, readiness.testInput.nextStep)
 
         state.testMode = false
@@ -165,6 +167,9 @@ final class SetupReadinessTests: XCTestCase {
         let singleNote = try XCTUnwrap(single.displayGoalNote)
         XCTAssertTrue(singleNote.contains("One display is enough"))
         XCTAssertTrue(singleNote.contains("Extra desktops"), "Guidance must account for optional virtual screens")
+        XCTAssertTrue(singleNote.contains("up to 4"))
+        XCTAssertTrue(singleNote.contains("Extra desktops"))
+        XCTAssertFalse(singleNote.contains("does not create"))
 
         let pair = SetupReadiness(snapshot: snapshot(displays: 2, sharing: true, connected: true))
         let pairNote = try XCTUnwrap(pair.displayGoalNote)
@@ -180,11 +185,35 @@ final class SetupReadinessTests: XCTestCase {
         XCTAssertNotEqual(five.status(of: .viewing), .ready)
         XCTAssertEqual(five.primaryNextStep, five.displays.nextStep)
         XCTAssertTrue(try XCTUnwrap(five.displays.nextStep).contains("Other monitors can stay connected"))
+        XCTAssertTrue(try XCTUnwrap(five.displays.nextStep).contains("Displays"))
+        XCTAssertFalse(try XCTUnwrap(five.displays.nextStep).contains("Disconnect"))
         XCTAssertNil(five.displayGoalNote)
 
         let none = SetupReadiness(snapshot: snapshot(displays: 0, sharing: true, connected: true))
         XCTAssertEqual(none.displays.status, .actionNeeded)
         XCTAssertNil(none.displayGoalNote)
+    }
+
+    func testDisplayCheckDistinguishesSelectedScreensFromConnectedInventory() throws {
+        var state = snapshot(displays: 0, screen: true)
+        state.availableDisplayCount = 6
+        let missing = SetupReadiness(snapshot: state)
+        XCTAssertEqual(missing.displays.status, .actionNeeded)
+        XCTAssertTrue(missing.displays.detail.contains("6"))
+        XCTAssertTrue(try XCTUnwrap(missing.primaryNextStep).contains("Displays"))
+        XCTAssertFalse(missing.displays.detail.contains("no usable display"))
+
+        state.displayCount = 1
+        let selected = SetupReadiness(snapshot: state)
+        XCTAssertEqual(selected.displays.status, .ready)
+        XCTAssertTrue(selected.displays.detail.contains("1 of 6"))
+        XCTAssertFalse(try XCTUnwrap(selected.displayGoalNote).contains("connect a monitor"))
+
+        state.displayCount = 4
+        let full = SetupReadiness(snapshot: state)
+        XCTAssertEqual(full.displays.status, .ready)
+        XCTAssertTrue(full.displays.detail.contains("4 of 6"))
+        XCTAssertNil(full.displayGoalNote)
     }
 
     func testEveryObservableCombinationKeepsReadyLabelsAndNextStepsHonest() {

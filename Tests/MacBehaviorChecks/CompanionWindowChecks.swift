@@ -15,12 +15,12 @@ func runCompanionWindowChecks(_ runner: CheckRunner) async {
     await runner.check("Reopening the companion window asks for its one scene and leaves sharing alone") {
         var opens = 0, activations = 0, loads = 0
         let gate = PreparationGate()
+        let keepAwake = KeepAwakeRecorder()
         let lifecycle = CompanionWindowLifecycle(activate: { activations += 1 })
         let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, remoteConfiguration: checkRemoteConfiguration, localAddresses: checkLocalAddresses, loadRemoteKey: { loads += 1; return key },
-                                   saveRemoteConfiguration: { _ in },
                                    contentProvider: { await gate.waitUntilReleased(); throw CheckError.preparationAbandoned },
                                    inventory: { [syntheticDisplay(1)] }, liveSession: { available },
-                                   keepAwake: KeepAwakeRecorder().hold)
+                                   keepAwake: keepAwake.hold)
         runner.expect(lifecycle.shouldHandleReopen(), "before any window has appeared, AppKit's own reopen runs")
         runner.expectEqual(activations, 0, "and nothing is activated")
 
@@ -48,10 +48,11 @@ func runCompanionWindowChecks(_ runner: CheckRunner) async {
 
     await runner.check("A remembered nearby host stays available with its window closed") {
         let gate = PreparationGate()
+        let keepAwake = KeepAwakeRecorder()
         let lifecycle = CompanionWindowLifecycle(activate: {})
-        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in }, contentProvider: { await gate.waitUntilReleased(); throw CheckError.preparationAbandoned },
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, contentProvider: { await gate.waitUntilReleased(); throw CheckError.preparationAbandoned },
                                    inventory: { [syntheticDisplay(1)] }, liveSession: { available },
-                                   keepAwake: KeepAwakeRecorder().hold)
+                                   keepAwake: keepAwake.hold)
         model.start()
         runner.expect(model.busy, "a local session is being prepared")
         lifecycle.windowClosed(model)
@@ -59,5 +60,26 @@ func runCompanionWindowChecks(_ runner: CheckRunner) async {
         model.stop()
         gate.release()
         await drainMainActor()
+    }
+
+    await runner.check("Isolated diagnostic flags skip saved hosting without reading saved keys") {
+        for flag in ["--capture-check", "--input-latency-check", "--pairing-store-check"] {
+            var loads = 0
+            let gate = PreparationGate()
+            let keepAwake = KeepAwakeRecorder()
+            defer { gate.release() }
+            let model = CompanionModel(lanConfiguration: LANHostConfiguration(enabled: true),
+                                       loadLANKey: { loads += 1; return key }, saveLANConfiguration: { _ in },
+                                       remoteConfiguration: checkRemoteConfiguration, localAddresses: checkLocalAddresses,
+                                       loadRemoteKey: { loads += 1; return key }, saveRemoteConfiguration: { _ in },
+                                       contentProvider: { await gate.waitUntilReleased(); throw CheckError.preparationAbandoned },
+                                       inventory: { [syntheticDisplay(1)] }, liveSession: { available },
+                                       keepAwake: keepAwake.hold)
+            let lifecycle = CompanionWindowLifecycle(activate: {})
+            runner.expect(lifecycle.windowAppeared(model, arguments: ["app", flag]), "\(flag) still completes first-appear registration")
+            runner.expect(loads == 0 && !model.busy && !model.sharing && !model.restartPending,
+                          "\(flag) must not auto-start saved hosting or read live keys")
+            model.stop()
+        }
     }
 }

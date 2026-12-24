@@ -2,12 +2,11 @@ import CoreGraphics
 import DeskCore
 import Foundation
 
-/// Turns gestures, clicks and typing on the session's displays into input messages.
+/// Turns gestures and clicks on the session's displays into pointer messages.
 ///
-/// This is the half of the client that decides what reaches the Mac's pointer and keyboard:
-/// one gesture owns the pointer at a time, held-back movement is coalesced and drained in
-/// order, every press is matched by a release on every end path, and direct clicks aim at the selected target while trackpad clicks use
-/// the previously placed pointer. It owns no connection. `DeskClientModel` supplies the gates and the
+/// One gesture owns the pointer at a time. Held-back movement is coalesced and drained in
+/// order, every press is matched by a release, and direct clicks aim at the selected target
+/// while trackpad clicks use the previously placed pointer. `DeskClientModel` supplies the gates and the
 /// one send path. A send that fails may end the session — and re-enter this object through
 /// `releaseGesture` and `forgetAllPositions` — before the call that made it returns, which is
 /// why gesture state is re-read after every send rather than assumed.
@@ -40,6 +39,7 @@ final class PointerInput {
     /// Where each display's pointer was last sent: the place every click and release lands.
     private var lastPoints: [UInt32: CGPoint] = [:]
     private var activeGesture: ActiveGesture?
+    private var hardwareMotionOwner: UUID?
     // Retire completed/cancelled recognizers so a late callback cannot press again. The
     // surface assigns a new UUID to every pinch; retaining the last 64 keeps this bounded.
     private var retiredGestureTokens: [UUID] = []
@@ -55,7 +55,49 @@ final class PointerInput {
 
     /// The display the active gesture belongs to, if one owns the pointer.
     var activeDisplayID: UInt32? { activeGesture?.displayID }
+    var supportsAtomicClicks = false
     var canPerformDiscreteAction: Bool { activeGesture == nil }
+
+    func ownsGesture(_ token: UUID) -> Bool { activeGesture?.token == token }
+
+    // Hardware pointer movement is not a focus-changing action: moving a mouse while
+    // typing must not cancel acknowledged keyboard delivery or interrupt a held drag.
+    func hoverPointer(token: UUID, displayID: UInt32, at point: CGPoint) {
+        guard activeGesture == nil, canControl(displayID), valid(point) else { return }
+        guard prepareHardwareMotion(token) else { return }
+        offerMove(displayID: displayID, point: point)
+    }
+
+    func scrollPointer(token: UUID, displayID: UInt32, at point: CGPoint, delta: CGSize) {
+        guard activeGesture == nil, canControl(displayID), valid(point),
+              delta.width.isFinite, delta.height.isFinite else { return }
+        guard prepareHardwareMotion(token) else { return }
+        offerMove(displayID: displayID, point: point)
+        offerScroll(displayID: displayID, deltaX: -Double(delta.width), deltaY: -Double(delta.height))
+    }
+
+    func finishHardwareScroll(token: UUID) {
+        guard hardwareMotionOwner == token else { return }
+        _ = flushPendingInput(drain: true)
+    }
+
+    /// End hover/scroll work only when no hand or button owns the shared pointer.
+    func cancelHardwareMotion(token: UUID) {
+        guard activeGesture == nil, hardwareMotionOwner == token else { return }
+        hardwareMotionOwner = nil
+        cancelPendingInput()
+    }
+
+    private func prepareHardwareMotion(_ token: UUID) -> Bool {
+        if hardwareMotionOwner != token {
+            // Drain before retargeting to another view; old wheel distance must
+            // not be posted after the pointer has entered another display.
+            guard flushPendingInput(drain: true) else { return false }
+            coalescer.reset()
+            hardwareMotionOwner = token
+        }
+        return true
+    }
 
     func hasPosition(displayID: UInt32) -> Bool {
         lastPoints[displayID] != nil
@@ -118,6 +160,19 @@ final class PointerInput {
         leftClick(displayID: displayID, at: point)
     }
 
+    /// A held pinch has its own target. Submitting it must never fall back to
+    /// the previous pointer location if the new placement is refused.
+    func directSecondaryClick(displayID: UInt32, at point: CGPoint, beforeInput: () -> Void = {}) {
+        guard activeGesture == nil, canControl(displayID), valid(point) else { return }
+        beforeInput()
+        guard activeGesture == nil, canControl(displayID) else { return }
+        cancelPendingInput()
+        coalescer.reset()
+        if !supportsAtomicClicks, !move(displayID: displayID, point: point) { return }
+        guard input(displayID: displayID, action: "rightClick", point: point) else { return }
+        recordPosition(displayID: displayID, point: point)
+    }
+
     func tapClick(displayID: UInt32, at point: CGPoint, beforeInput: () -> Void = {}) {
         guard canControl(displayID), valid(point) else { return }
         if let active = activeGesture {
@@ -138,8 +193,12 @@ final class PointerInput {
         guard flushPendingInput(drain: true) else { return }
         releaseGesture()
         guard let point = lastPoints[displayID] else { return }
-        move(displayID: displayID, point: point)
-        input(displayID: displayID, action: action, point: point)
+        if !supportsAtomicClicks, !move(displayID: displayID, point: point) { return }
+        if input(displayID: displayID, action: action, point: point) {
+            // The click may have warped the cursor onto this display; do not suppress a
+            // subsequent hover back to whatever point the coalescer last released.
+            coalescer.reset()
+        }
     }
 
     /// Moves this display's pointer and presses nothing: placement asked for by name. An
@@ -150,6 +209,9 @@ final class PointerInput {
     func placePointer(displayID: UInt32, at point: CGPoint, beforeInput: () -> Void = {}) {
         guard activeGesture == nil, canControl(displayID), valid(point) else { return }
         beforeInput()
+        guard activeGesture == nil, canControl(displayID) else { return }
+        cancelPendingInput()
+        coalescer.reset()
         move(displayID: displayID, point: point)
     }
 
@@ -162,6 +224,15 @@ final class PointerInput {
     /// Mac: this is the sequence a Drag pinch already sends. Callers decide whether a click may
     /// happen at all; `updateGesture` still re-checks control and the coordinate.
     private func leftClick(displayID: UInt32, at point: CGPoint) {
+        if supportsAtomicClicks {
+            guard activeGesture == nil, canControl(displayID), valid(point) else { return }
+            // A click supersedes any coalesced hover at an older location.
+            cancelPendingInput()
+            coalescer.reset()
+            guard input(displayID: displayID, action: "primaryClick", point: point) else { return }
+            recordPosition(displayID: displayID, point: point)
+            return
+        }
         let token = UUID()
         updateGesture(token: token, displayID: displayID, mode: .interact,
                       start: point, point: point, translation: .zero)
@@ -169,27 +240,20 @@ final class PointerInput {
                       start: point, point: point, translation: .zero)
     }
 
-    // MARK: Typing
-
-    /// Finish owed pointer input before a keyboard queue takes over the focused app.
+    /// Finish owed pointer input before the acknowledged keyboard queue takes over.
     func prepareKeyboardInput(displayID: UInt32) -> Bool {
-        guard canControl(displayID), flushPendingInput(drain: true) else { return false }
+        if let active = activeGesture, !canControl(active.displayID) {
+            releaseGesture()
+        }
+        guard canControl(displayID) else { return false }
+        guard flushPendingInput(drain: true) else {
+            if let active = activeGesture, !canControl(active.displayID) {
+                releaseGesture()
+            }
+            return false
+        }
         releaseGesture()
         return canControl(displayID)
-    }
-
-    func sendText(_ text: String, displayID: UInt32) -> Bool {
-        guard canControl(displayID), !text.isEmpty, text.utf8.count <= 4_096 else { return false }
-        // Held-back movement is ordered ahead of the text, and a flush that failed has
-        // already dropped the session, so there is nothing left to type into.
-        guard prepareKeyboardInput(displayID: displayID) else { return false }
-        return send(DeskMessage(kind: "input", displayID: displayID, action: "text", text: text))
-    }
-
-    func sendKey(_ key: String, displayID: UInt32) {
-        guard canControl(displayID), DeskMessage.supportedKeys.contains(key) else { return }
-        guard prepareKeyboardInput(displayID: displayID) else { return }
-        _ = send(DeskMessage(kind: "input", displayID: displayID, action: "key", text: key))
     }
 
     // MARK: Gesture lifecycle
@@ -413,24 +477,41 @@ final class PointerInput {
         // bounded scroll budget now; releaseGesture would otherwise discard all
         // but its first 500-pixel chunk. Ordinary movement keeps the 60 Hz cadence.
         let maximumBatches = drain ? Int((InputCoalescer.scrollBudget / InputCoalescer.scrollLimit).rounded(.up)) : 1
+        var droppedStale = false
+        defer {
+            if droppedStale, !coalescer.hasPendingInput { hardwareMotionOwner = nil }
+        }
         for _ in 0..<maximumBatches {
-            guard coalescer.hasPendingInput else { return true }
+            guard coalescer.hasPendingInput else { return drain || !droppedStale }
             let batch = coalescer.flush(now: Self.now())
             if let pointer = batch.move {
-                guard move(displayID: pointer.displayID, point: pointer.point) else { return false }
+                if canControl(pointer.displayID) {
+                    guard move(displayID: pointer.displayID, point: pointer.point) else { return false }
+                } else {
+                    guard isLinked() else { return false }
+                    coalescer.discard(displayID: pointer.displayID)
+                    droppedStale = true
+                }
             }
             if let scroll = batch.scroll {
                 // A delayed scroll is gated the same as a live one, so a flush cannot deliver
                 // distance to a display whose grant or frame went away while it waited.
-                guard canControl(scroll.displayID),
-                      send(DeskMessage(
-                          kind: "input", displayID: scroll.displayID, action: "scroll",
-                          deltaX: scroll.deltaX, deltaY: scroll.deltaY
-                      )) else { return false }
+                if canControl(scroll.displayID) {
+                    guard send(DeskMessage(
+                        kind: "input", displayID: scroll.displayID, action: "scroll",
+                        deltaX: scroll.deltaX, deltaY: scroll.deltaY
+                    )) else { return false }
+                } else {
+                    guard isLinked() else { return false }
+                    coalescer.discard(displayID: scroll.displayID)
+                    droppedStale = true
+                }
             }
-            if !drain, case .after(let seconds) = batch.next { scheduleFlush(after: seconds) }
+            if !drain, case .after(let seconds) = batch.next, coalescer.hasPendingInput {
+                scheduleFlush(after: seconds)
+            }
         }
-        return true
+        return drain || !droppedStale
     }
 
     /// One flush, and only while something is actually held back. A repeating timer would
@@ -452,6 +533,7 @@ final class PointerInput {
         flushTask?.cancel()
         flushTask = nil
         coalescer.discard()
+        hardwareMotionOwner = nil
     }
 
     private static func now() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
@@ -464,9 +546,13 @@ final class PointerInput {
     @discardableResult
     private func move(displayID: UInt32, point: CGPoint) -> Bool {
         guard input(displayID: displayID, action: "move", point: point) else { return false }
+        recordPosition(displayID: displayID, point: point)
+        return true
+    }
+
+    private func recordPosition(displayID: UInt32, point: CGPoint) {
         let isNewlyPlaced = lastPoints.updateValue(point, forKey: displayID) == nil
         if isNewlyPlaced { onPointedDisplaysChanged(Set(lastPoints.keys)) }
-        return true
     }
 
     /// Reports whether the event was queued, so a gesture never assumes a button is down

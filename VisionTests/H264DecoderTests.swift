@@ -1,3 +1,7 @@
+import AVFoundation
+import Combine
+import CoreMedia
+import CoreVideo
 import DeskCore
 import Foundation
 import UIKit
@@ -79,6 +83,84 @@ enum SyntheticUnit {
 
 final class H264DecoderTests: XCTestCase {
 
+    func testBudgetRejectsDirectDecoderBeforeAnyNativeAllocation() throws {
+        let budget = H264DecoderBudget(limit: 0)
+        var formats = 0, sessions = 0
+        let decoder = H264Decoder(beforeSessionCreation: { sessions += 1 }, budget: budget,
+                                  beforeFormatCreation: { formats += 1 })
+        XCTAssertNil(decoder.decode(try XCTUnwrap(H264Fixture.frames.first)))
+        XCTAssertEqual(formats, 0)
+        XCTAssertEqual(sessions, 0)
+        XCTAssertEqual(budget.reservedBytes, 0)
+    }
+
+    func testInProgressNativeCreationHoldsAggregateCapacity() throws {
+        let frame = try XCTUnwrap(H264Fixture.frames.first)
+        let bytes = try XCTUnwrap(H264Geometry(sps: XCTUnwrap(frame.sps))).decoderReservationBytes
+        let budget = H264DecoderBudget(limit: bytes)
+        let entered = expectation(description: "Reserved before native creation")
+        let finished = expectation(description: "Native creation completed")
+        let gate = DispatchSemaphore(value: 0)
+        let first = H264Decoder(budget: budget, beforeFormatCreation: {
+            entered.fulfill()
+            gate.wait()
+        })
+        let second = H264Decoder(budget: budget)
+        defer { gate.signal(); first.invalidate(); second.invalidate() }
+        DispatchQueue.global(qos: .userInitiated).async {
+            XCTAssertNotNil(first.decode(frame))
+            finished.fulfill()
+        }
+        wait(for: [entered], timeout: 5)
+        XCTAssertEqual(budget.reservedBytes, bytes)
+        XCTAssertNil(second.decode(frame), "Pending native creation already consumes capacity.")
+        gate.signal()
+        wait(for: [finished], timeout: 5)
+        first.reset()
+        XCTAssertEqual(budget.reservedBytes, 0)
+        XCTAssertNotNil(second.decode(frame))
+    }
+
+    func testReservationSurvivesReuseAndEndsOnResetInvalidationAndDeinit() throws {
+        let frame = try XCTUnwrap(H264Fixture.frames.first)
+        let bytes = try XCTUnwrap(H264Geometry(sps: XCTUnwrap(frame.sps))).decoderReservationBytes
+        let budget = H264DecoderBudget(limit: bytes)
+        var first: H264Decoder? = H264Decoder(budget: budget)
+        let second = H264Decoder(budget: budget)
+        XCTAssertNotNil(first?.decode(frame))
+        XCTAssertEqual(budget.reservedBytes, bytes)
+        XCTAssertNotNil(first?.decode(frame), "Same SPS reuses its reservation.")
+        XCTAssertNil(second.decode(frame), "A different decoder cannot spend occupied capacity.")
+        first?.reset()
+        XCTAssertEqual(budget.reservedBytes, 0)
+        XCTAssertNotNil(second.decode(frame))
+        second.invalidate()
+        second.invalidate()
+        XCTAssertEqual(budget.reservedBytes, 0)
+        XCTAssertNotNil(first?.decode(frame))
+        first = nil
+        XCTAssertEqual(budget.reservedBytes, 0)
+    }
+
+    func testChangedParametersAndDecodeFailureReleaseReservation() throws {
+        let frame = try XCTUnwrap(H264Fixture.frames.first)
+        let bytes = try XCTUnwrap(H264Geometry(sps: XCTUnwrap(frame.sps))).decoderReservationBytes
+        let budget = H264DecoderBudget(limit: bytes)
+        let decoder = H264Decoder(budget: budget)
+        XCTAssertNotNil(decoder.decode(frame))
+        var broken = frame
+        broken.pps = Data([0x68, 0])
+        XCTAssertTrue(broken.isValid)
+        XCTAssertNil(decoder.decode(broken))
+        XCTAssertEqual(budget.reservedBytes, 0, "Failed replacement releases old and new admission.")
+        XCTAssertNotNil(decoder.decode(frame), "Capacity is reusable after a failed rebuild.")
+        broken = frame
+        broken.payload = SyntheticUnit.avcc([SyntheticUnit.nalUnit(type: 5)])
+        XCTAssertTrue(broken.isValid)
+        XCTAssertNil(decoder.decode(broken))
+        XCTAssertEqual(budget.reservedBytes, 0)
+    }
+
     func testDecoderRejectsAFrameThatFailsWireValidation() {
         let decoder = H264Decoder()
         defer { decoder.invalidate() }
@@ -159,6 +241,74 @@ final class H264DecoderTests: XCTestCase {
         decoder.invalidate()
         XCTAssertNil(decoder.decode(keyframe), "invalidate is permanent")
     }
+
+    func testDecodeWithOutcomeDistinguishesBudgetExceededFromDecodeFailure() throws {
+        try XCTSkipUnless(H264Fixture.isAvailable, H264Fixture.unavailableReason)
+        let frame = try XCTUnwrap(H264Fixture.frames.first)
+        let bytes = try XCTUnwrap(H264Geometry(sps: XCTUnwrap(frame.sps))).decoderReservationBytes
+        let empty = H264Decoder(budget: H264DecoderBudget(limit: 0))
+        guard case .budgetExceeded = empty.decodeWithOutcome(frame) else {
+            return XCTFail("expected .budgetExceeded")
+        }
+        let normal = H264Decoder(budget: H264DecoderBudget(limit: bytes))
+        defer { normal.invalidate() }
+        guard case .failed = normal.decodeWithOutcome(SyntheticUnit.undecodableKeyframe(sequence: 0)) else {
+            return XCTFail("expected .failed")
+        }
+        guard case .image(let image) = normal.decodeWithOutcome(frame) else {
+            return XCTFail("expected .image")
+        }
+        XCTAssertEqual(image.width, frame.width)
+        XCTAssertEqual(image.height, frame.height)
+    }
+
+    func testDecodePixelBufferAndMakeDisplaySampleBufferWithNativeFormat() throws {
+        try XCTSkipUnless(H264Fixture.isAvailable, H264Fixture.unavailableReason)
+        let frames = H264Fixture.frames
+        let first = try XCTUnwrap(frames.first)
+
+        let empty = H264Decoder(budget: H264DecoderBudget(limit: 0), pixelFormat: .native)
+        defer { empty.invalidate() }
+        guard case .budgetExceeded = empty.decodePixelBuffer(first) else {
+            return XCTFail("expected .budgetExceeded")
+        }
+
+        let decoder = H264Decoder(pixelFormat: .native)
+        defer { decoder.invalidate() }
+        guard case .failed = decoder.decodePixelBuffer(SyntheticUnit.malformed(sequence: 0)) else {
+            return XCTFail("expected .failed for malformed payload")
+        }
+
+        for frame in frames {
+            // Exercise a non-zero-start Data slice through the zero-copy CMBlockBuffer wrapper.
+            var sliced = frame
+            sliced.payload = (Data([0, 0, 0, 0]) + frame.payload).dropFirst(4)
+            guard case .pixelBuffer(let decoded) = decoder.decodePixelBuffer(sliced) else {
+                return XCTFail("expected .pixelBuffer for frame \(frame.sequence)")
+            }
+            XCTAssertEqual(decoded.width, frame.width)
+            XCTAssertEqual(decoded.height, frame.height)
+            XCTAssertEqual(CVPixelBufferGetWidth(decoded.pixelBuffer), frame.width)
+            XCTAssertEqual(CVPixelBufferGetHeight(decoded.pixelBuffer), frame.height)
+            XCTAssertNotNil(CVPixelBufferGetIOSurface(decoded.pixelBuffer))
+            let format = CVPixelBufferGetPixelFormatType(decoded.pixelBuffer)
+            XCTAssertTrue(format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                          || format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                          "native decode should produce standard uncompressed NV12 IOSurfaces")
+
+            let sampleBuffer = try XCTUnwrap(H264Decoder.makeDisplaySampleBuffer(from: decoded.pixelBuffer))
+            XCTAssertNotNil(CMSampleBufferGetImageBuffer(sampleBuffer))
+            XCTAssertEqual(CMSampleBufferGetPresentationTimeStamp(sampleBuffer), .zero)
+            let attachments = try XCTUnwrap(CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false))
+            XCTAssertGreaterThan(CFArrayGetCount(attachments), 0)
+            let rawDict = try XCTUnwrap(CFArrayGetValueAtIndex(attachments, 0))
+            let dictionary = unsafeBitCast(rawDict, to: CFDictionary.self)
+            let key = Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque()
+            let rawValue = try XCTUnwrap(CFDictionaryGetValue(dictionary, key))
+            let flag = unsafeBitCast(rawValue, to: CFBoolean.self)
+            XCTAssertTrue(CFBooleanGetValue(flag))
+        }
+    }
 }
 
 // MARK: - DisplayStream
@@ -208,6 +358,28 @@ final class DisplayStreamVideoTests: XCTestCase {
         XCTAssertNil(stream.decodeWarning)
         XCTAssertTrue(stream.needsKeyframe)
         XCTAssertFalse(stream.isFresh())
+    }
+
+    func testClearingIdleDisplaysDoesNotConsumeNextDisplaysFirstDecodeSlot() async throws {
+        let idle = (0..<DisplayStream.maximumNativeWorkers).map { _ in DisplayStream(info: info()) }
+        idle.forEach { $0.clear() }
+        let replacement = DisplayStream(info: info())
+        replacement.accept(jpeg: try jpeg())
+        await wait(for: "the first replacement frame") { replacement.isFresh() }
+        XCTAssertNotNil(replacement.image)
+    }
+
+    func testOtherImageFormatsAreNotAcceptedAsJPEGOrAllowedToCancelItsDecode() async throws {
+        let stream = DisplayStream(info: info())
+        let picture = try jpeg()
+        let png = try XCTUnwrap(UIImage(data: picture)?.pngData())
+        stream.accept(jpeg: png)
+        XCTAssertNotNil(stream.decodeWarning)
+        XCTAssertNil(stream.image)
+        stream.accept(jpeg: picture)
+        stream.accept(jpeg: png)
+        await wait(for: "the in-flight JPEG") { stream.isFresh() }
+        XCTAssertNil(stream.decodeWarning)
     }
 
     // MARK: Admission, observed through the stream
@@ -280,6 +452,27 @@ final class DisplayStreamVideoTests: XCTestCase {
 
         XCTAssertGreaterThan(requests, 0, "the queue must overflow and demand a keyframe")
         XCTAssertTrue(stream.needsKeyframe)
+    }
+
+    /// The Mac keeps sending through a stall until its six-frame receipt window fills, then
+    /// probes. At 90 fps that is at most ten frames in 250 ms, and they arrive together.
+    /// Losing that burst would cancel the pinch and the typing in progress.
+    func testABurstAfterAnOrdinaryNetworkStallKeepsInputAlive() async throws {
+        XCTAssertTrue(H264Fixture.isAvailable, H264Fixture.unavailableReason)
+        let stream = DisplayStream(info: info())
+        stream.accept(video: try XCTUnwrap(H264Fixture.frames.first))
+        await wait(for: "the initial video picture") { stream.isFresh() }
+        var requests = 0
+        stream.onKeyframeNeeded = { requests += 1 }
+        let predicted = try XCTUnwrap(H264Fixture.frames.first { !$0.isKeyframe })
+        for sequence in 1...UInt64(10) {
+            var frame = predicted
+            frame.sequence = sequence
+            stream.accept(video: frame)
+        }
+        XCTAssertEqual(requests, 0)
+        XCTAssertFalse(stream.needsKeyframe)
+        XCTAssertTrue(stream.isFresh())
     }
 
     // MARK: Freshness follows a successful decode, never a failed one
@@ -639,6 +832,331 @@ final class DisplayStreamVideoTests: XCTestCase {
         await wait(for: "the recovery keyframe") { stream.isFresh() }
         XCTAssertFalse(stream.needsKeyframe)
     }
+
+    func testBudgetExceededSurfacesWarningAndStopsKeyframeRequests() async throws {
+        try XCTSkipUnless(H264Fixture.isAvailable, H264Fixture.unavailableReason)
+        let frames = H264Fixture.frames
+        let first = try XCTUnwrap(frames.first)
+        let budget = H264DecoderBudget(limit: 0)
+        let gate = NativeWorkGate("none")
+        let stream = DisplayStream(
+            info: info(width: first.width, height: first.height),
+            beforeNativeWork: { @Sendable kind in gate.enter(kind) },
+            makeDecoder: { H264Decoder(budget: budget) }
+        )
+        var requests = 0, invalidations = 0
+        stream.onKeyframeNeeded = { requests += 1 }
+        stream.onInputInvalidated = { invalidations += 1 }
+
+        stream.accept(video: first)
+        await wait(for: "budget warning") { stream.decodeWarning != nil }
+
+        XCTAssertEqual(stream.decodeWarning, "Video budget exceeded — try Efficient quality or close a screen.")
+        XCTAssertTrue(stream.needsKeyframe)
+        XCTAssertFalse(stream.isFresh())
+        XCTAssertEqual(requests, 0)
+        XCTAssertGreaterThan(invalidations, 0)
+        stream.requestRefreshIfStalled(at: ProcessInfo.processInfo.systemUptime + 10)
+        stream.accept(video: frames[1])
+        XCTAssertEqual(requests, 0)
+        XCTAssertEqual(budget.reservedBytes, 0)
+        await wait(for: "decoder retirement") { gate.snapshot.contains("retire") }
+    }
+
+    func testPreGapInFlightVideoFrameCannotRestoreFreshnessWhenRecoveryKeyframeIsQueued() async throws {
+        try XCTSkipUnless(H264Fixture.isAvailable, H264Fixture.unavailableReason)
+        let frames = H264Fixture.frames
+        let first = try XCTUnwrap(frames.first)
+        let gate = NativeWorkGate("video", occurrence: 2)
+        defer { gate.release() }
+        let stream = DisplayStream(
+            info: info(width: first.width, height: first.height),
+            beforeNativeWork: { @Sendable kind in gate.enter(kind) }
+        )
+        stream.accept(video: first)
+        await wait(for: "initial keyframe") { stream.isFresh() }
+
+        stream.accept(video: frames[1])
+        await wait(for: "predicted frame blocked in decoder") { gate.snapshot == ["video", "video"] }
+
+        var gapped = frames[2]
+        gapped.sequence = 5
+        stream.accept(video: gapped)
+        XCTAssertFalse(stream.isFresh())
+
+        let brokenRecovery = SyntheticUnit.undecodableKeyframe(sequence: 6, width: first.width, height: first.height)
+        stream.accept(video: brokenRecovery)
+        XCTAssertFalse(stream.isFresh(), "queuing a recovery keyframe must not restore freshness")
+
+        var publishedStampWhileRecovering = false
+        let subscription = stream.$receivedAt.sink { if $0 != nil { publishedStampWhileRecovering = true } }
+        var receipts: [UInt64] = []
+        stream.onDecodedVideo = { receipts.append($0) }
+
+        gate.release()
+        await wait(for: "broken recovery failure") { stream.decodeWarning != nil }
+        subscription.cancel()
+
+        XCTAssertFalse(publishedStampWhileRecovering)
+        XCTAssertTrue(receipts.isEmpty)
+        XCTAssertNil(stream.receivedAt)
+        XCTAssertFalse(stream.isFresh())
+
+        var validRecovery = try XCTUnwrap(frames.last)
+        validRecovery.sequence = 7
+        stream.accept(video: validRecovery)
+        await wait(for: "valid recovery keyframe") { stream.isFresh() }
+        XCTAssertFalse(stream.needsKeyframe)
+        XCTAssertEqual(receipts, [7])
+
+        let retiresBefore = gate.snapshot.filter { $0 == "retire" }.count
+        stream.clear()
+        await wait(for: "final decoder retirement") { gate.snapshot.filter { $0 == "retire" }.count > retiresBefore }
+    }
+
+    func testKeyframeClearsQueuedPredictedBacklogInsteadOfOverflowing() async throws {
+        try XCTSkipUnless(H264Fixture.isAvailable, H264Fixture.unavailableReason)
+        let frames = H264Fixture.frames
+        let first = try XCTUnwrap(frames.first)
+        let predicted = try XCTUnwrap(frames.first { !$0.isKeyframe })
+        let gate = NativeWorkGate("video")
+        defer { gate.release() }
+        let stream = DisplayStream(
+            info: info(width: first.width, height: first.height),
+            beforeNativeWork: { @Sendable kind in gate.enter(kind) }
+        )
+        var requests = 0
+        stream.onKeyframeNeeded = { requests += 1 }
+        stream.accept(video: first)
+        await wait(for: "first frame blocked") { gate.snapshot == ["video"] }
+
+        for sequence in 1...UInt64(DisplayStream.maximumPendingVideoFrames) {
+            var frame = predicted
+            frame.sequence = sequence
+            stream.accept(video: frame)
+        }
+        var keyframe = try XCTUnwrap(frames.last)
+        keyframe.sequence = UInt64(DisplayStream.maximumPendingVideoFrames + 1)
+        stream.accept(video: keyframe)
+        XCTAssertEqual(requests, 0, "a keyframe must supersede queued frames instead of overflowing")
+
+        gate.release()
+        await wait(for: "queued keyframe decode") { stream.isFresh() }
+        XCTAssertEqual(requests, 0)
+        XCTAssertEqual(gate.snapshot, ["video", "video"])
+        stream.clear()
+        await wait(for: "decoder retirement") { gate.snapshot.contains("retire") }
+    }
+
+    func testFirstKeyframePreservesMatchingSizeInitialJPEGWhileDecoding() async throws {
+        try XCTSkipUnless(H264Fixture.isAvailable, H264Fixture.unavailableReason)
+        let first = try XCTUnwrap(H264Fixture.frames.first)
+        let gate = NativeWorkGate("video")
+        defer { gate.release() }
+        let stream = DisplayStream(
+            info: info(width: first.width, height: first.height),
+            beforeNativeWork: { @Sendable kind in gate.enter(kind) }
+        )
+        stream.accept(jpeg: try jpeg(width: first.width, height: first.height))
+        await wait(for: "initial JPEG") { stream.isFresh() }
+        let initial = try XCTUnwrap(stream.image)
+
+        stream.accept(video: first)
+        await wait(for: "first video frame blocked") { gate.snapshot == ["jpeg", "video"] }
+        XCTAssertTrue(stream.image === initial)
+        XCTAssertTrue(stream.isFresh())
+
+        gate.release()
+        await wait(for: "keyframe replaces initial JPEG") { stream.image !== initial && stream.isFresh() }
+        XCTAssertFalse(stream.needsKeyframe)
+        stream.clear()
+        await wait(for: "decoder retirement") { gate.snapshot.contains("retire") }
+    }
+
+    func testExpiredJPEGRecoveryInvalidatesInputGeneration() async throws {
+        var clock: TimeInterval = 100
+        let stream = DisplayStream(info: info(), now: { clock })
+        let picture = try jpeg()
+        stream.accept(jpeg: picture)
+        await wait(for: "initial JPEG") { stream.isFresh(at: clock) }
+        let freshGeneration = stream.inputGeneration
+
+        clock += 0.5
+        stream.accept(jpeg: picture)
+        await wait(for: "second fresh JPEG") { stream.receivedAt == 100.5 }
+        XCTAssertEqual(stream.inputGeneration, freshGeneration)
+
+        clock += DisplayStream.freshnessInterval + 1
+        XCTAssertFalse(stream.isFresh(at: clock))
+        let recoveryStamp = clock
+        stream.accept(jpeg: picture)
+        await wait(for: "recovered JPEG") { stream.receivedAt == recoveryStamp }
+        XCTAssertTrue(stream.isFresh(at: clock))
+        XCTAssertNotEqual(stream.inputGeneration, freshGeneration)
+    }
+
+    func testIdleVideoStreamDeinitRetiresDecoderOffMainThread() async throws {
+        try XCTSkipUnless(H264Fixture.isAvailable, H264Fixture.unavailableReason)
+        let first = try XCTUnwrap(H264Fixture.frames.first)
+        let bytes = try XCTUnwrap(H264Geometry(sps: XCTUnwrap(first.sps))).decoderReservationBytes
+        let budget = H264DecoderBudget(limit: bytes)
+        let ranOffMain = NativeWorkGate("none")
+        var stream: DisplayStream? = DisplayStream(
+            info: info(width: first.width, height: first.height),
+            beforeNativeWork: { @Sendable kind in
+                ranOffMain.enter(Thread.isMainThread ? "main:\(kind)" : kind)
+            },
+            makeDecoder: { H264Decoder(budget: budget) }
+        )
+        stream?.accept(video: first)
+        await wait(for: "decoded keyframe") { stream?.isFresh() == true }
+        XCTAssertEqual(ranOffMain.snapshot, ["video"])
+        XCTAssertEqual(budget.reservedBytes, bytes)
+        stream = nil
+        await wait(for: "async deinit invalidation") { budget.reservedBytes == 0 }
+    }
+
+    func testVideoLayerAttachmentTracksLiveStateAndThrottlesThumbnails() async throws {
+        try XCTSkipUnless(H264Fixture.isAvailable, H264Fixture.unavailableReason)
+        let frames = H264Fixture.frames
+        try XCTSkipUnless(frames.count >= 4, "the fixture needs at least four frames")
+        let first = frames[0]
+        var clock: TimeInterval = 100
+        let stream = DisplayStream(info: info(width: first.width, height: first.height), now: { clock })
+        let layer = AVSampleBufferDisplayLayer()
+        layer.videoGravity = .resizeAspect
+        defer { stream.detachVideoLayer(layer) }
+
+        XCTAssertFalse(stream.hasLiveVideoLayerFrame)
+        XCTAssertFalse(stream.hasVisiblePicture)
+        XCTAssertNil(stream.frameSize)
+
+        var imageWrites = 0
+        var frameSizeWrites = 0
+        var liveFlagWrites = 0
+        let cancellables = [
+            stream.$image.dropFirst().sink { _ in imageWrites += 1 },
+            stream.$frameSize.dropFirst().sink { _ in frameSizeWrites += 1 },
+            stream.$hasLiveVideoLayerFrame.dropFirst().sink { _ in liveFlagWrites += 1 }
+        ]
+        defer { cancellables.forEach { $0.cancel() } }
+
+        stream.attachVideoLayer(layer)
+        stream.accept(video: first)
+        await wait(for: "initial live video layer frame") { stream.hasLiveVideoLayerFrame }
+        let expectedSize = CGSize(width: first.width, height: first.height)
+        XCTAssertTrue(stream.hasVisiblePicture)
+        XCTAssertTrue(stream.isFresh(at: clock))
+        XCTAssertEqual(stream.frameSize, expectedSize)
+        XCTAssertEqual(stream.imageSize, expectedSize)
+        XCTAssertNil(stream.image)
+        XCTAssertEqual(imageWrites, 0)
+        XCTAssertEqual(frameSizeWrites, 1)
+        XCTAssertEqual(liveFlagWrites, 1)
+
+        clock += 0.016
+        stream.accept(video: frames[1])
+        await wait(for: "second frame on live layer") { stream.receivedAt == clock }
+        XCTAssertTrue(stream.isFresh(at: clock))
+        XCTAssertNil(stream.image)
+        XCTAssertEqual(imageWrites, 0)
+        XCTAssertEqual(frameSizeWrites, 1)
+        XCTAssertEqual(liveFlagWrites, 1)
+
+        stream.beginThumbnail()
+        clock += 0.016
+        stream.accept(video: frames[2])
+        await wait(for: "initial thumbnail frame") { stream.receivedAt == clock }
+        XCTAssertNotNil(stream.image)
+        XCTAssertEqual(imageWrites, 1)
+
+        clock += 0.05
+        stream.accept(video: frames[3])
+        await wait(for: "throttled thumbnail frame") { stream.receivedAt == clock }
+        XCTAssertEqual(imageWrites, 1)
+
+        var frame4 = frames[3]
+        frame4.sequence = 4
+        clock += 0.25
+        stream.accept(video: frame4)
+        await wait(for: "refreshed thumbnail frame") { stream.receivedAt == clock }
+        XCTAssertEqual(imageWrites, 2)
+
+        stream.endThumbnail()
+        var frame5 = frames[3]
+        frame5.sequence = 5
+        clock += 1.0
+        stream.accept(video: frame5)
+        await wait(for: "post-thumbnail frame") { stream.receivedAt == clock }
+        XCTAssertEqual(imageWrites, 2)
+
+        stream.detachVideoLayer(layer)
+        XCTAssertFalse(stream.hasLiveVideoLayerFrame)
+        XCTAssertTrue(stream.hasVisiblePicture)
+
+        stream.clear()
+        XCTAssertNil(stream.frameSize)
+        XCTAssertNil(stream.image)
+        XCTAssertFalse(stream.hasVisiblePicture)
+        XCTAssertFalse(stream.hasLiveVideoLayerFrame)
+    }
+
+    func testVideoLayerDetachAndSwitchToJPEGAndNativeUpgrade() async throws {
+        try XCTSkipUnless(H264Fixture.isAvailable, H264Fixture.unavailableReason)
+        let frames = H264Fixture.frames
+        let first = try XCTUnwrap(frames.first)
+        let last = try XCTUnwrap(frames.last)
+        let gate = NativeWorkGate("none")
+        let stream = DisplayStream(
+            info: info(width: first.width, height: first.height),
+            beforeNativeWork: { @Sendable kind in gate.enter(kind) }
+        )
+        let layer = AVSampleBufferDisplayLayer()
+
+        // Start without a layer (BGRA decoder), then attach and verify seamless upgrade on keyframe.
+        stream.accept(video: first)
+        await wait(for: "initial image-backed video frame") { stream.image != nil }
+        var keyframeRequests = 0
+        stream.onKeyframeNeeded = { keyframeRequests += 1 }
+        stream.attachVideoLayer(layer)
+        XCTAssertEqual(keyframeRequests, 1)
+
+        stream.accept(video: frames[1])
+        await wait(for: "predicted frame displays on attached layer") { stream.hasLiveVideoLayerFrame }
+        XCTAssertTrue(stream.isFresh())
+
+        var receipts: [UInt64] = []
+        stream.onDecodedVideo = { receipts.append($0) }
+        let retiresBefore = gate.snapshot.filter { $0 == "retire" }.count
+        var recovery = last
+        recovery.sequence = 2
+        stream.accept(video: recovery)
+        await wait(for: "decoder upgrade to native on keyframe") {
+            gate.snapshot.filter { $0 == "retire" }.count > retiresBefore && receipts.contains(2)
+        }
+        XCTAssertTrue(stream.isFresh())
+
+        // Switching to JPEG clears the live video layer flag immediately and updates frameSize.
+        stream.accept(jpeg: try jpeg(width: 48, height: 32))
+        XCTAssertFalse(stream.hasLiveVideoLayerFrame)
+        await wait(for: "JPEG fallback picture") { stream.frameSize == CGSize(width: 48, height: 32) }
+        XCTAssertFalse(stream.usesVideo)
+        XCTAssertTrue(stream.hasVisiblePicture)
+        XCTAssertTrue(stream.isFresh())
+
+        // Without an image thumbnail, detaching the last layer drops hasVisiblePicture and freshness.
+        stream.clear()
+        var freshKey = first
+        freshKey.sequence = 3
+        stream.accept(video: freshKey)
+        await wait(for: "layer-only keyframe") { stream.hasLiveVideoLayerFrame }
+        XCTAssertNil(stream.image)
+        XCTAssertTrue(stream.isFresh())
+        stream.detachVideoLayer(layer)
+        XCTAssertFalse(stream.hasLiveVideoLayerFrame)
+        XCTAssertFalse(stream.hasVisiblePicture)
+        XCTAssertFalse(stream.isFresh())
+    }
 }
 
 // The barrier pauses synchronous native work, which task cancellation cannot interrupt.
@@ -647,12 +1165,16 @@ private final class NativeWorkGate: @unchecked Sendable {
     private let lock = NSLock()
     private let semaphore = DispatchSemaphore(value: 0)
     private let blockedKind: String
+    private let blockedOccurrence: Int
     private var events: [String] = []
-    init(_ kind: String) { blockedKind = kind }
+    init(_ kind: String, occurrence: Int = 1) {
+        blockedKind = kind
+        blockedOccurrence = occurrence
+    }
     func enter(_ kind: String) {
         lock.lock()
         events.append(kind)
-        let shouldBlock = kind == blockedKind && events.filter { $0 == kind }.count == 1
+        let shouldBlock = kind == blockedKind && events.filter { $0 == kind }.count == blockedOccurrence
         lock.unlock()
         if shouldBlock { semaphore.wait() }
     }
@@ -868,7 +1390,7 @@ extension BoundedDisplayWorkerTests {
         var original: DisplayStream? = DisplayStream(
             info: DeskFixtures.display, beforeNativeWork: { @Sendable kind in gate.enter(kind) }
         )
-        weak var removed = original
+        weak let removed = original
         var fillers: [DisplayStream] = []
         var replacements: [DisplayStream] = []
         var stagedRemoval = false

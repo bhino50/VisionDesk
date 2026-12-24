@@ -41,20 +41,38 @@ static BOOL VDHasSelectors(NSString *name, NSArray<NSString *> *selectors) {
     uint32_t _displayID;
 }
 + (BOOL)isSupported {
-    return VDHasSelectors(@"CGVirtualDisplay", @[@"initWithDescriptor:", @"applySettings:", @"displayID"])
+    BOOL hasSerial = VDHasSelectors(@"CGVirtualDisplayDescriptor", @[@"setSerialNumber:"])
+        || VDHasSelectors(@"CGVirtualDisplayDescriptor", @[@"setSerialNum:"]);
+    return hasSerial
+        && VDHasSelectors(@"CGVirtualDisplay", @[@"initWithDescriptor:", @"applySettings:", @"displayID"])
         && VDHasSelectors(@"CGVirtualDisplayDescriptor", @[@"init", @"setName:", @"setQueue:",
-            @"setVendorID:", @"setProductID:", @"setSerialNum:", @"setSerialNumber:", @"setMaxPixelsWide:",
+            @"setVendorID:", @"setProductID:", @"setMaxPixelsWide:",
             @"setMaxPixelsHigh:", @"setSizeInMillimeters:", @"setRedPrimary:",
             @"setGreenPrimary:", @"setBluePrimary:", @"setWhitePoint:"])
         && VDHasSelectors(@"CGVirtualDisplayMode", @[@"initWithWidth:height:refreshRate:"])
         && VDHasSelectors(@"CGVirtualDisplaySettings", @[@"init", @"setModes:", @"setHiDPI:"]);
 }
 - (instancetype)initWithName:(NSString *)name error:(NSError **)error {
+    return [self initWithName:name width:1920 height:1080 refreshRate:60 hiDPI:NO error:error];
+}
+- (instancetype)initWithName:(NSString *)name
+                       width:(unsigned int)width
+                      height:(unsigned int)height
+                 refreshRate:(double)refreshRate
+                       hiDPI:(BOOL)hiDPI
+                       error:(NSError **)error {
     self = [super init];
     if (!self) return nil;
     NSString *failure = nil;
-    if (![NSThread isMainThread]) failure = @"Create extra desktops on the main thread.";
-    else if (![VDVirtualDisplay isSupported]) failure = @"Extra desktops are unavailable on this version of macOS.";
+    if (![NSThread isMainThread]) {
+        failure = @"Create extra desktops on the main thread.";
+    } else if (width < 640 || width > 4096 || height < 640 || height > 4096) {
+        failure = @"Extra desktop dimensions must be between 640 and 4096 pixels.";
+    } else if (!(refreshRate >= 30.0 && refreshRate <= 120.0)) {
+        failure = @"Extra desktop refresh rate must be between 30 and 120 Hz.";
+    } else if (![VDVirtualDisplay isSupported]) {
+        failure = @"Extra desktops are unavailable on this version of macOS.";
+    }
     if (!failure) {
         @try {
             id descriptor = [[NSClassFromString(@"CGVirtualDisplayDescriptor") alloc] init];
@@ -63,20 +81,28 @@ static BOOL VDHasSelectors(NSString *name, NSArray<NSString *> *selectors) {
             [descriptor setVendorID:0x5644];
             [descriptor setProductID:1];
             unsigned int serial = arc4random_uniform(UINT32_MAX - 1) + 1;
-            [descriptor setSerialNum:serial];
-            [descriptor setSerialNumber:serial];
-            [descriptor setMaxPixelsWide:1920];
-            [descriptor setMaxPixelsHigh:1080];
-            [descriptor setSizeInMillimeters:CGSizeMake(509, 286)];
+            if ([descriptor respondsToSelector:@selector(setSerialNumber:)]) {
+                [descriptor setSerialNumber:serial];
+            } else if ([descriptor respondsToSelector:@selector(setSerialNum:)]) {
+                [descriptor setSerialNum:serial];
+            }
+            unsigned int maxPixelsWide = hiDPI ? width * 2 : width;
+            unsigned int maxPixelsHigh = hiDPI ? height * 2 : height;
+            [descriptor setMaxPixelsWide:maxPixelsWide];
+            [descriptor setMaxPixelsHigh:maxPixelsHigh];
+            [descriptor setSizeInMillimeters:CGSizeMake((CGFloat)width * 25.4 / 96.0,
+                                                        (CGFloat)height * 25.4 / 96.0)];
             [descriptor setRedPrimary:CGPointMake(0.64, 0.33)];
             [descriptor setGreenPrimary:CGPointMake(0.30, 0.60)];
             [descriptor setBluePrimary:CGPointMake(0.15, 0.06)];
             [descriptor setWhitePoint:CGPointMake(0.3127, 0.3290)];
             id display = [[NSClassFromString(@"CGVirtualDisplay") alloc] initWithDescriptor:descriptor];
-            id mode = [[NSClassFromString(@"CGVirtualDisplayMode") alloc] initWithWidth:1920 height:1080 refreshRate:60];
+            id mode = [[NSClassFromString(@"CGVirtualDisplayMode") alloc] initWithWidth:width
+                                                                                 height:height
+                                                                            refreshRate:refreshRate];
             id settings = [[NSClassFromString(@"CGVirtualDisplaySettings") alloc] init];
             if (display && mode && settings) {
-                [settings setHiDPI:0];
+                [settings setHiDPI:(hiDPI ? 1 : 0)];
                 [settings setModes:@[mode]];
                 if ([display applySettings:settings] && [display displayID] != kCGNullDirectDisplay) {
                     _nativeDisplay = display;
@@ -94,6 +120,33 @@ static BOOL VDHasSelectors(NSString *name, NSArray<NSString *> *selectors) {
                                       userInfo:@{NSLocalizedDescriptionKey: failure}];
     return nil;
 }
-- (uint32_t)displayID { return _displayID; }
-- (void)invalidate { _nativeDisplay = nil; _displayID = kCGNullDirectDisplay; }
+- (uint32_t)displayID {
+    @synchronized (self) { return _displayID; }
+}
+- (void)invalidate {
+    id native = nil;
+    @synchronized (self) {
+        native = _nativeDisplay;
+        _nativeDisplay = nil;
+        _displayID = kCGNullDirectDisplay;
+    }
+    if (native && ![NSThread isMainThread]) {
+        CFTypeRef retained = CFBridgingRetain(native);
+        native = nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            CFRelease(retained);
+        });
+    }
+}
+- (void)dealloc {
+    id native = _nativeDisplay;
+    _nativeDisplay = nil;
+    if (native && ![NSThread isMainThread]) {
+        CFTypeRef retained = CFBridgingRetain(native);
+        native = nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            CFRelease(retained);
+        });
+    }
+}
 @end

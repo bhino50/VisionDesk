@@ -13,9 +13,9 @@
 #   * remove a real backup or staging directory — retention runs against fixture trees, one
 #     of which has a space in its path to match the real checkout
 #
-# build_and_run.sh and build_vision.sh are only invoked for negative preflight cases, which
-# exit before `swift build` and before project generation. Each such check also asserts that
-# no staging directory appeared and that the real project file is byte-identical afterwards.
+# The real checkout's build entry points are only invoked for negative preflight cases, which
+# exit before `swift build` or project generation. A separate fixture uses a stub Swift command
+# to check packaging lock contention.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -29,6 +29,8 @@ unset VISION_DESK_TEAM_ID VISION_DESK_BUNDLE_ID VISION_DESK_MAC_BUNDLE_ID
 
 FIXTURES="$(mktemp -d "${TMPDIR:-/tmp}/visiondesk-startup.XXXXXX")"
 trap 'rm -rf "$FIXTURES"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 # A path containing a space reproduces the real checkout, "Mac Apps".
 SPACED="$FIXTURES/Mac Apps"
 SENTINEL="FIXTURE-IDENTITY-SENTINEL"
@@ -111,13 +113,15 @@ EXTRACT_PY
 }
 
 REPORT_VALIDATOR="$FIXTURES/report_validator.py"
+ADDRESS_VALIDATOR="$FIXTURES/address_validator.py"
 extract_embedded_python REPORT_PY "$REPORT_VALIDATOR"
+extract_embedded_python ADDRESS_PY "$ADDRESS_VALIDATOR"
 
 check_report() {
-    local name="$1" body="$2" mode="$3" expected="$4"
+    local name="$1" body="$2" mode="$3" expected="$4" remote_address="${5:-}"
     local path="$FIXTURES/runtime-report.json"
     printf '%s' "$body" >"$path"
-    capture python3 "$REPORT_VALIDATOR" "$path" "launch-id" "com.example.VisionDeskMac" "$mode"
+    capture python3 "$REPORT_VALIDATOR" "$path" "launch-id" "com.example.VisionDeskMac" "$mode" "$remote_address"
     if { ((expected == 0)) && ((LAST_STATUS == 0)); } ||
         { ((expected != 0)) && ((LAST_STATUS != 0)); }; then
         report "runtime validator: $name" 0
@@ -141,8 +145,62 @@ check_report "missing PID" \
     '{"reportID":"launch-id","bundleID":"com.example.VisionDeskMac","windows":["main"]}' --verify 1
 check_report "boolean PID" "$(report_body launch-id '["main"]' true)" --verify 1
 check_report "negative PID" "$(report_body launch-id '["main"]' -1)" --verify 1
+check_report "remote sharing failed" \
+    "$(report_body launch-id '["main"]' "$$" ',"remoteAccessEnabled":true,"sharing":false,"remoteAddress":"100.70.0.1:58271"')" \
+    --remote-host 1 100.70.0.1
+check_report "remote access disabled while sharing" \
+    "$(report_body launch-id '["main"]' "$$" ',"remoteAccessEnabled":false,"sharing":true,"remoteAddress":"100.70.0.1:58271"')" \
+    --remote-host 1 100.70.0.1
+check_report "remote access flag missing while sharing" \
+    "$(report_body launch-id '["main"]' "$$" ',"sharing":true,"remoteAddress":"100.70.0.1:58271"')" \
+    --remote-host 1 100.70.0.1
+check_report "remote address mismatch" \
+    "$(report_body launch-id '["main"]' "$$" ',"remoteAccessEnabled":true,"sharing":true,"remoteAddress":"100.70.0.2:58271"')" \
+    --remote-host 1 100.70.0.1
+check_report "remote port mismatch" \
+    "$(report_body launch-id '["main"]' "$$" ',"remoteAccessEnabled":true,"sharing":true,"remoteAddress":"100.70.0.1:9999"')" \
+    --remote-host 1 100.70.0.1
+check_report "remote address missing" \
+    "$(report_body launch-id '["main"]' "$$" ',"remoteAccessEnabled":true,"sharing":true')" \
+    --remote-host 1 100.70.0.1
+check_report "remote sharing ready" \
+    "$(report_body launch-id '["main"]' "$$" ',"remoteAccessEnabled":true,"sharing":true,"remoteAddress":"100.70.0.1:58271"')" \
+    --remote-host 0 100.70.0.1
+check_report "remote sharing ready (bare host)" \
+    "$(report_body launch-id '["main"]' "$$" ',"remoteAccessEnabled":true,"sharing":true,"remoteAddress":"100.70.0.1"')" \
+    --remote-host 0 100.70.0.1
 check_report "verify ignores sharing state" \
     "$(report_body launch-id '["main"]' "$$" ',"sharing":false')" --verify 0
+
+extract_embedded_python DIAGNOSTIC_PY "$FIXTURES/diagnostic_validator.py"
+check_diagnostic() {
+    local name="$1" body="$2" expected="$3"
+    local path="$FIXTURES/capture-check.json"
+    printf '%s' "$body" >"$path"
+    capture python3 "$FIXTURES/diagnostic_validator.py" "$path" launch-id
+    report "diagnostic receipt: $name" "$([[ "$LAST_STATUS" == "$expected" ]] && echo 0 || echo 1)"
+}
+check_diagnostic "current capture passed" '{"reportID":"launch-id","success":true}' 0
+check_diagnostic "capture failed after a successful launch" '{"reportID":"launch-id","success":false}' 1
+check_diagnostic "previous launch passed" '{"reportID":"previous","success":true}' 1
+check_diagnostic "incomplete result" '{"reportID":"launch-id"}' 1
+check_diagnostic "unreadable result" 'invalid' 1
+
+check_address() {
+    local name="$1" address="$2" expected="$3"
+    capture python3 "$ADDRESS_VALIDATOR" "$address"
+    if { ((expected == 0)) && ((LAST_STATUS == 0)); } ||
+        { ((expected != 0)) && ((LAST_STATUS != 0)); }; then
+        report "remote address: $name" 0
+    else
+        report "remote address: $name" 1
+    fi
+}
+
+check_address "Tailscale CGNAT accepted" 100.70.0.1 0
+check_address "private LAN rejected" 192.168.1.5 1
+check_address "above the /10 rejected" 100.128.0.1 1
+check_address "not an address rejected" not-an-ip 1
 
 # ---------------------------------------------------------------------------
 # Developer-directory preflight
@@ -541,15 +599,16 @@ make_generator_fixture() {
     mkdir -p "$root/script" "$root/Sources/DeskCore" "$root/Sources/DeskTransport" \
         "$root/VisionApp" "$root/VisionTests"
     cp "$GENERATOR" "$root/script/generate_xcode_project.py"
+    cp "$ROOT_DIR/script/release_version.py" "$ROOT_DIR/script/MacInfo.plist" "$root/script/"
     : >"$root/Sources/DeskCore/Core.swift"
     : >"$root/Sources/DeskTransport/Transport.swift"
     : >"$root/VisionApp/App.swift"
     : >"$root/VisionTests/Tests.swift"
     if [[ "${2:-}" == "with-resources" ]]; then
         : >"$root/VisionApp/Info.plist"
-        : >"$root/VisionApp/VisionDesk.entitlements"
         : >"$root/VisionApp/PrivacyInfo.xcprivacy"
         : >"$root/Sources/DeskTransport/PrivacyInfo.xcprivacy"
+        : >"$root/VisionApp/VisionDesk.entitlements"
         local icon="$root/VisionApp/Assets.xcassets/AppIcon.solidimagestack"
         mkdir -p "$icon/Front.solidimagestacklayer/Content.imageset" \
             "$icon/Back.solidimagestacklayer/Content.imageset"
@@ -595,37 +654,28 @@ if [[ $LAST_STATUS -eq 0 ]] &&
 fi
 report "generation: complete fixture writes a project carrying the registered identifiers" "$generated"
 
-capture python3 - "$COMPLETE/VisionDesk.xcodeproj/project.pbxproj" <<'PY'
-import plistlib
-import sys
+capture python3 - "$COMPLETE" <<'VERSION_PARITY'
+from pathlib import Path
+import plistlib, sys
+root = Path(sys.argv[1])
+metadata = plistlib.loads((root / "script/MacInfo.plist").read_bytes())
+objects = plistlib.loads((root / "VisionDesk.xcodeproj/project.pbxproj").read_bytes())["objects"]
+targets = [o["buildSettings"] for o in objects.values() if "PRODUCT_BUNDLE_IDENTIFIER" in o.get("buildSettings", {})]
+assert targets
+for settings in targets:
+    assert settings["CURRENT_PROJECT_VERSION"] == metadata["CFBundleVersion"]
+    assert settings["MARKETING_VERSION"] == metadata["CFBundleShortVersionString"]
+assert sum(o.get("path", "").endswith("PrivacyInfo.xcprivacy") for o in objects.values()) == 2
+VERSION_PARITY
+report "generation: both platforms share validated version metadata and bundle privacy manifests" "$LAST_STATUS"
 
-with open(sys.argv[1], "rb") as project_file:
-    objects = plistlib.load(project_file)["objects"]
-for name, expected in (
-    ("VisionDesk", "VisionApp/PrivacyInfo.xcprivacy"),
-    ("DeskTransport", "Sources/DeskTransport/PrivacyInfo.xcprivacy"),
-):
-    target = next(item for item in objects.values()
-                  if item["isa"] == "PBXNativeTarget" and item["name"] == name)
-    copied_paths = [objects[objects[build]["fileRef"]]["path"]
-                    for phase in target["buildPhases"]
-                    if objects[phase]["isa"] == "PBXResourcesBuildPhase"
-                    for build in objects[phase]["files"]]
-    assert copied_paths.count(expected) == 1, (name, copied_paths)
-    assert sum(path.endswith(".xcprivacy") for path in copied_paths) == 1, copied_paths
-PY
-report "generation: app and transport each copy their own privacy manifest into their bundle" "$LAST_STATUS"
-
-for manifest in VisionApp/PrivacyInfo.xcprivacy Sources/DeskTransport/PrivacyInfo.xcprivacy; do
-    NO_MANIFEST="$(make_generator_fixture no-manifest with-resources)"
-    run_generator "$NO_MANIFEST"
-    NO_MANIFEST_HASH="$(project_hash "$NO_MANIFEST")"
-    rm "$NO_MANIFEST/$manifest"
-    run_generator "$NO_MANIFEST"
-    report "generation: missing $manifest preserves an existing project" \
-        "$([[ $LAST_STATUS -ne 0 && "$LAST_OUTPUT" == *"$manifest"* \
-            && "$(project_hash "$NO_MANIFEST")" == "$NO_MANIFEST_HASH" ]] && echo 0 || echo 1)"
-done
+BAD_VERSION="$(make_generator_fixture invalid-version with-resources)"
+run_generator "$BAD_VERSION"
+BEFORE_BAD_VERSION="$(project_hash "$BAD_VERSION")"
+echo 'broken metadata' >"$BAD_VERSION/script/MacInfo.plist"
+run_generator "$BAD_VERSION"
+report "generation: invalid version metadata preserves the last usable project" \
+    "$([[ $LAST_STATUS -ne 0 && "$LAST_OUTPUT" == *"MacInfo.plist"* && "$(project_hash "$BAD_VERSION")" == "$BEFORE_BAD_VERSION" ]] && echo 0 || echo 1)"
 
 NO_ICON="$(make_generator_fixture no-icon with-resources)"
 run_generator "$NO_ICON"
@@ -662,6 +712,146 @@ if [[ $LAST_STATUS -eq 0 && "$(project_hash "$COMPLETE")" != "$REGISTERED_HASH" 
 fi
 report "generation: a valid identifier change still regenerates the project" "$regenerated"
 
+SIGNING_FIXTURE="$(make_generator_fixture signing with-resources)"
+SIGNING_PROJECT="$SIGNING_FIXTURE/VisionDesk.xcodeproj/project.pbxproj"
+run_generator "$SIGNING_FIXTURE"
+report "generation: a fresh simulator project supports unsigned example builds" \
+    "$([[ $LAST_STATUS -eq 0 ]] && grep -q 'org.visiondesk.VisionDesk' "$SIGNING_PROJECT" && echo 0 || echo 1)"
+run_generator "$SIGNING_FIXTURE" VISION_DESK_TEAM_ID=ABCDE12345 VISION_DESK_BUNDLE_ID=com.fixture.Debug
+# A device Release configuration can legitimately use another team and app ID.
+python3 - "$SIGNING_PROJECT" <<'SIGNING_FIXTURE_PY'
+from pathlib import Path
+import plistlib, sys
+path = Path(sys.argv[1])
+project = plistlib.loads(path.read_bytes())
+for configuration in project["objects"].values():
+    settings = configuration.get("buildSettings", {})
+    if configuration.get("name") == "Release" and "DEVELOPMENT_TEAM" in settings:
+        settings["DEVELOPMENT_TEAM"] = "RELSE12345"
+        settings["PRODUCT_BUNDLE_IDENTIFIER"] = settings["PRODUCT_BUNDLE_IDENTIFIER"].replace("Debug", "Release")
+path.write_bytes(plistlib.dumps(project, sort_keys=False))
+SIGNING_FIXTURE_PY
+split_hash="$(project_hash "$SIGNING_FIXTURE")"
+run_generator "$SIGNING_FIXTURE"
+report "generation: running the simulator preserves each target's Debug and Release signing settings" \
+    "$([[ $LAST_STATUS -eq 0 && "$(project_hash "$SIGNING_FIXTURE")" == "$split_hash" ]] && echo 0 || echo 1)"
+run_generator "$SIGNING_FIXTURE" VISION_DESK_BUNDLE_ID=com.fixture.Renamed
+report "generation: a bundle-only override preserves both configured teams" \
+    "$([[ $LAST_STATUS -eq 0 ]] && grep -q 'com.fixture.Renamed.DeskCore' "$SIGNING_PROJECT" \
+        && grep -q 'ABCDE12345' "$SIGNING_PROJECT" && grep -q 'RELSE12345' "$SIGNING_PROJECT" && echo 0 || echo 1)"
+run_generator "$SIGNING_FIXTURE" VISION_DESK_TEAM_ID=NEWID12345
+report "generation: a team-only override retains the registered bundle and framework IDs" \
+    "$([[ $LAST_STATUS -eq 0 ]] && grep -q 'NEWID12345' "$SIGNING_PROJECT" \
+        && grep -q 'com.fixture.Renamed.DeskCore' "$SIGNING_PROJECT" && echo 0 || echo 1)"
+# Xcode may save an edited generated project in its native OpenStep format.
+cat >"$SIGNING_PROJECT" <<'OPENSTEP_PROJECT'
+// !$*UTF8*$!
+{
+    objects = {
+        APP = { isa = PBXNativeTarget; name = VisionDesk; buildConfigurationList = CONFIGS; };
+        CONFIGS = { isa = XCConfigurationList; buildConfigurations = (DEBUG); };
+        DEBUG = { isa = XCBuildConfiguration; name = Debug; buildSettings = {
+            PRODUCT_BUNDLE_IDENTIFIER = com.fixture.Native;
+            DEVELOPMENT_TEAM = NATIVE12345;
+            "DEVELOPMENT_TEAM[sdk=xros*]" = XRDEV12345;
+        }; };
+    };
+}
+OPENSTEP_PROJECT
+run_generator "$SIGNING_FIXTURE"
+report "generation: Xcode's native plist format preserves signing and SDK-specific team settings" \
+    "$([[ $LAST_STATUS -eq 0 ]] && grep -q 'com.fixture.Native.DeskCore' "$SIGNING_PROJECT" \
+        && grep -q 'XRDEV12345' "$SIGNING_PROJECT" && echo 0 || echo 1)"
+cat >"$SIGNING_PROJECT" <<'EMPTY_ID_PROJECT'
+// !$*UTF8*$!
+{
+    objects = {
+        APP = { isa = PBXNativeTarget; name = VisionDesk; buildConfigurationList = CONFIGS; };
+        CONFIGS = { isa = XCConfigurationList; buildConfigurations = (DEBUG); };
+        DEBUG = { isa = XCBuildConfiguration; name = Debug; buildSettings = {
+            PRODUCT_BUNDLE_IDENTIFIER = "";
+        }; };
+    };
+}
+EMPTY_ID_PROJECT
+run_generator "$SIGNING_FIXTURE"
+report "generation: empty existing bundle identifier falls back to default" \
+    "$([[ $LAST_STATUS -eq 0 ]] && grep -q 'org.visiondesk.VisionDesk.DeskCore' "$SIGNING_PROJECT" \
+        && ! grep -q '>\\.DeskCore<' "$SIGNING_PROJECT" && echo 0 || echo 1)"
+printf 'truncated project' >"$SIGNING_PROJECT"
+broken_hash="$(project_hash "$SIGNING_FIXTURE")"
+run_generator "$SIGNING_FIXTURE"
+report "generation: an unreadable existing project is preserved" \
+    "$([[ $LAST_STATUS -ne 0 && "$(project_hash "$SIGNING_FIXTURE")" == "$broken_hash" ]] && echo 0 || echo 1)"
+run_generator "$SIGNING_FIXTURE" VISION_DESK_BUNDLE_ID=com.fixture.Repaired VISION_DESK_TEAM_ID=ABCDE12345
+report "generation: supplying both registered identifiers can repair an unreadable project" \
+    "$([[ $LAST_STATUS -eq 0 ]] && grep -q 'com.fixture.Repaired.DeskCore' "$SIGNING_PROJECT" && echo 0 || echo 1)"
+
+# Pause one simulator process immediately after it reads the old settings. A concurrent
+# explicit update must survive that race. Already-open files must retain their old contents.
+capture python3 - "$SIGNING_FIXTURE" <<'CONCURRENT_SIGNING_PY'
+import os
+from pathlib import Path
+import plistlib
+import select
+import subprocess
+import sys
+
+fixture = Path(sys.argv[1])
+generator = str(fixture / "script/generate_xcode_project.py")
+project = fixture / "VisionDesk.xcodeproj/project.pbxproj"
+scheme = project.parent / "xcshareddata/xcschemes/VisionDesk.xcscheme"
+old_project = project.read_bytes()
+old_scheme = scheme.read_bytes().replace(b'version="1.3"', b'version="1.2"')
+scheme.write_bytes(old_scheme)
+pause_after_read = """
+import os, plistlib, runpy, sys
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+load = plistlib.load
+def read_then_wait(*args, **kwargs):
+    project = load(*args, **kwargs)
+    if os.path.basename(getattr(args[0], "name", "")) != "project.pbxproj":
+        return project
+    print("read", flush=True)
+    assert sys.stdin.readline().strip() == "resume"
+    return project
+plistlib.load = read_then_wait
+runpy.run_path(sys.argv[1], run_name="__main__")
+"""
+with project.open("rb") as pinned_project, scheme.open("rb") as pinned_scheme:
+    simulator = subprocess.Popen([sys.executable, "-c", pause_after_read, generator],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    updater = None
+    try:
+        assert select.select([simulator.stdout], [], [], 10)[0], "simulator did not read the settings"
+        assert simulator.stdout.readline().strip() == "read"
+        updater = subprocess.Popen([sys.executable, generator], stdout=subprocess.PIPE,
+                                   env={**os.environ, "VISION_DESK_BUNDLE_ID": "com.fixture.Concurrent",
+                                        "VISION_DESK_TEAM_ID": "CNCUR12345"})
+        try:
+            updater.wait(timeout=0.5)
+            raise AssertionError("update bypassed the simulator's settings lock")
+        except subprocess.TimeoutExpired:
+            pass
+        simulator.communicate("resume\n", timeout=10)
+        assert simulator.returncode == 0
+        assert updater.wait(timeout=10) == 0
+    finally:
+        for child in (simulator, updater):
+            if child is not None and child.poll() is None:
+                child.kill()
+                child.wait()
+    assert pinned_project.read() == old_project and pinned_scheme.read() == old_scheme
+    assert old_scheme != scheme.read_bytes()
+    objects = plistlib.loads(project.read_bytes())["objects"]
+    for config in objects.values():
+        settings = config.get("buildSettings", {})
+        if "PRODUCT_BUNDLE_IDENTIFIER" in settings:
+            assert settings["PRODUCT_BUNDLE_IDENTIFIER"].startswith("com.fixture.Concurrent")
+            assert settings["DEVELOPMENT_TEAM"] == "CNCUR12345"
+CONCURRENT_SIGNING_PY
+report "generation: overlapping simulator and update preserve signing and publish complete files" "$LAST_STATUS"
+
 # "Left unchanged" has to hold for a project that already exists, not only for a fixture that
 # never had one, so this case generates first and then removes a required resource.
 EXISTING="$(make_generator_fixture existing with-resources)"
@@ -674,6 +864,62 @@ report "generation: a missing resource preserves an already generated project" \
         && "$LAST_OUTPUT" == *"Missing required app resource: VisionApp/Info.plist"* \
         && "$LAST_OUTPUT" == *"left unchanged"* \
         && "$(project_hash "$EXISTING")" == "$EXISTING_HASH" ]] && echo 0 || echo 1)"
+
+# ---------------------------------------------------------------------------
+# Concurrent companion packaging
+# ---------------------------------------------------------------------------
+LOCK_FIXTURE="$SPACED/companion-lock"
+LOCK_PATH="$LOCK_FIXTURE/.build/companion-build.lock"
+mkdir -p "$LOCK_FIXTURE/script/lib" "$LOCK_FIXTURE/.build/app-stage.active" "$LOCK_FIXTURE/bin"
+cp "$ROOT_DIR/script/build_and_run.sh" "$LOCK_FIXTURE/script/"
+cp "$PREFLIGHT_LIB" "$LOCK_FIXTURE/script/lib/"
+printf '#!/bin/sh\necho "fixture reached Swift"\nexit 42\n' >"$LOCK_FIXTURE/bin/swift"
+chmod +x "$LOCK_FIXTURE/bin/swift"
+LOCK_BUILD=(env PATH="$LOCK_FIXTURE/bin:$PATH" DEVELOPER_DIR="$TOOLS_ONLY"
+    VISION_DESK_SIGNING_IDENTITY=- bash "$LOCK_FIXTURE/script/build_and_run.sh" --build-only)
+
+capture /usr/bin/lockf -k -t 0 "$LOCK_PATH" "${LOCK_BUILD[@]}"
+report "companion lock: a concurrent build exits before doing work" \
+    "$([[ $LAST_STATUS -eq 75 && "$LAST_OUTPUT" == *"Another VisionDesk Mac build"* \
+        && "$LAST_OUTPUT" != *"fixture reached Swift"* \
+        && -d "$LOCK_FIXTURE/.build/app-stage.active" ]] && echo 0 || echo 1)"
+capture "${LOCK_BUILD[@]}"
+report "companion lock: the next build proceeds after the holder exits" \
+    "$([[ $LAST_STATUS -eq 42 && "$LAST_OUTPUT" == *"fixture reached Swift"* ]] && echo 0 || echo 1)"
+
+# Verify shipped is_running() matches only this checkout's executable (including spaces)
+# and ignores a VisionDeskMac binary running from another path such as /Applications.
+IS_RUNNING_FN="$FIXTURES/is_running.sh"
+python3 - "$ROOT_DIR/script/build_and_run.sh" "$IS_RUNNING_FN" <<'EXTRACT_FN'
+from pathlib import Path
+import sys
+lines = Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+start = next(i for i, line in enumerate(lines) if line.startswith("is_running() {"))
+end = next(i for i in range(start + 1, len(lines)) if lines[i] == "}")
+Path(sys.argv[2]).write_text("\n".join(lines[start : end + 1]) + "\n", encoding="utf-8")
+EXTRACT_FN
+PROC_STUBS="$FIXTURES/proc-stubs"
+mkdir -p "$PROC_STUBS"
+cat >"$PROC_STUBS/pgrep" <<'STUB'
+#!/bin/sh
+printf '42424\n'
+STUB
+cat >"$PROC_STUBS/ps" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$VISIONDESK_STUB_COMM"
+STUB
+chmod +x "$PROC_STUBS/pgrep" "$PROC_STUBS/ps"
+SCOPED_EXE="$SPACED/VisionDesk/dist/VisionDeskMac.app/Contents/MacOS/VisionDeskMac"
+capture env PATH="$PROC_STUBS:$PATH" APP_NAME=VisionDeskMac APP_EXECUTABLE="$SCOPED_EXE" \
+    VISIONDESK_STUB_COMM="/Applications/VisionDeskMac.app/Contents/MacOS/VisionDeskMac" \
+    bash -c 'set -euo pipefail; source "$1"; is_running' bash "$IS_RUNNING_FN"
+report "companion process check: ignores VisionDeskMac running from another path" \
+    "$([[ $LAST_STATUS -eq 1 ]] && echo 0 || echo 1)"
+capture env PATH="$PROC_STUBS:$PATH" APP_NAME=VisionDeskMac APP_EXECUTABLE="$SCOPED_EXE" \
+    VISIONDESK_STUB_COMM="$SCOPED_EXE" \
+    bash -c 'set -euo pipefail; source "$1"; is_running' bash "$IS_RUNNING_FN"
+report "companion process check: matches VisionDeskMac running from this checkout path" \
+    "$([[ $LAST_STATUS -eq 0 ]] && echo 0 || echo 1)"
 
 # ---------------------------------------------------------------------------
 # Negative preflight in the real checkout
@@ -716,12 +962,28 @@ check_preflight "unsupported visionOS mode" "usage:" \
     "$ROOT_DIR/script/build_vision.sh" not-a-mode
 check_preflight "unsupported companion mode" "usage:" \
     "$ROOT_DIR/script/build_and_run.sh" --not-a-mode
-check_preflight "remote launcher still requires signing" "stable signing identity" \
+check_preflight "remote host without an address" "VISION_DESK_REMOTE_ADDRESS" \
     "$ROOT_DIR/script/build_and_run.sh" --remote-host
+# This validation runs Python before the script resolves Xcode. /usr/bin/python3
+# is an xcrun shim on a stock Mac and cannot run under the synthetic Xcode path.
+check_preflight "remote host with a private LAN address" "Tailscale IPv4 address" \
+    env -u DEVELOPER_DIR VISION_DESK_REMOTE_ADDRESS=192.168.1.5 "$ROOT_DIR/script/build_and_run.sh" --remote-host
 check_preflight "blank signing identity file" "stable signing identity" \
     "$ROOT_DIR/script/build_and_run.sh" --verify
 check_preflight "invalid companion bundle identifier" "reverse-DNS bundle identifier" \
     env VISION_DESK_MAC_BUNDLE_ID=not-reverse-dns "$ROOT_DIR/script/build_and_run.sh" --verify
+check_preflight "empty companion bundle identifier" "reverse-DNS bundle identifier" \
+    env VISION_DESK_MAC_BUNDLE_ID="" "$ROOT_DIR/script/build_and_run.sh" --verify
+check_preflight "blank companion bundle identifier" "reverse-DNS bundle identifier" \
+    env VISION_DESK_MAC_BUNDLE_ID="   " "$ROOT_DIR/script/build_and_run.sh" --verify
+check_preflight "test_vision rejects non-UUID simulator identifier" "UUID" \
+    "$ROOT_DIR/script/test_vision.sh" not-a-uuid
+check_preflight "test_vision rejects regex dot simulator identifier" "UUID" \
+    "$ROOT_DIR/script/test_vision.sh" .
+check_preflight "test_vision rejects flag-like simulator identifier" "UUID" \
+    "$ROOT_DIR/script/test_vision.sh" -v
+check_preflight "test_vision rejects tools-only developer directory" "full Xcode installation" \
+    env DEVELOPER_DIR="$TOOLS_ONLY" "$ROOT_DIR/script/test_vision.sh" 00000000-0000-0000-0000-000000000000
 
 report "preflight: the real signing configuration was never consulted" \
     "$([[ "$PREFLIGHT_OUTPUT" != *"config/mac-signing-identity.txt"* ]] && echo 0 || echo 1)"
@@ -782,7 +1044,7 @@ accepted = case_patterns(text[first : text.index("esac", first)])
 second = text.index('case "$MODE" in', text.index("REPORT_MODE=0"))
 reporting = case_patterns(text[second : text.index("esac", second)])
 
-expected = {"--verify", "--capture-check", "--input-check"}
+expected = {"--verify", "--capture-check", "--input-check", "--remote-host"}
 if reporting != expected:
     raise SystemExit(f"reporting modes drifted: {sorted(reporting)} != {sorted(expected)}")
 if not reporting <= accepted:
@@ -799,10 +1061,10 @@ for mode in sorted(reporting):
 plain = [line for line in opens if "--args" not in line]
 if len(plain) != 1:
     raise SystemExit(f"expected exactly one non-reporting launch, found {len(plain)}")
+if "--enable-remote-host" in text:
+    raise SystemExit("build_and_run.sh must not pass the ignored --enable-remote-host launch argument")
 if launch.count("if ((REPORT_MODE)); then") != 2:
     raise SystemExit("a reporting launch is no longer paired with report validation")
-if "--enable-remote-host" in text:
-    raise SystemExit("launcher must not silently configure remote access")
 PARITY_PY
 report "report modes dispatch and validate consistently: build_and_run.sh" "$LAST_STATUS"
 

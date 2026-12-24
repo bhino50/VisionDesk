@@ -124,6 +124,31 @@ final class DisplayCaptureSizeTests: XCTestCase {
         }
     }
 
+    func testSharpPortraitDisplaysFitPerStreamDecoderBudget() throws {
+        let fixtures = [(2880, 5120), (3384, 6016), (2160, 4096), (2560, 3840), (2560, 4096)]
+        for (width, height) in fixtures {
+            let result = try DisplayCaptureSize(pixelWidth: width, aspectWidth: width,
+                                                aspectHeight: height, format: .h264, quality: .sharp)
+            XCTAssertLessThanOrEqual(result.width, min(width, DisplayQuality.Profile.sharp.maximumWidth))
+            XCTAssertGreaterThanOrEqual(result.width, EncodedVideoFrame.minimumDimension)
+            XCTAssertGreaterThanOrEqual(result.height, EncodedVideoFrame.minimumDimension)
+            XCTAssertTrue(result.width.isMultiple(of: 2) && result.height.isMultiple(of: 2))
+            let codedWidth = (result.width + 15) / 16 * 16
+            let codedHeight = (result.height + 15) / 16 * 16
+            XCTAssertLessThanOrEqual(codedWidth, 4096)
+            XCTAssertLessThanOrEqual(codedHeight, 4096)
+            XCTAssertLessThanOrEqual(codedWidth * codedHeight, EncodedVideoFrame.maximumPixels)
+            XCTAssertLessThanOrEqual(codedWidth * codedHeight * H264Geometry.bytesPerCodedPixel,
+                                     H264DecoderBudget.perStreamLimit,
+                                     "\(width)x\(height) exceeded per-stream H.264 reservation budget")
+            assertAspect(result, width: width, height: height, format: .h264)
+        }
+        let studioPortrait = try DisplayCaptureSize(pixelWidth: 2880, aspectWidth: 2880,
+                                                    aspectHeight: 5120, format: .h264, quality: .sharp)
+        XCTAssertEqual(studioPortrait.width, 2160)
+        XCTAssertEqual(studioPortrait.height, 3840)
+    }
+
     private func size(_ width: Int, _ height: Int, format: DisplayCaptureSize.Format) throws -> DisplayCaptureSize {
         try DisplayCaptureSize(pixelWidth: width, aspectWidth: width, aspectHeight: height, format: format)
     }

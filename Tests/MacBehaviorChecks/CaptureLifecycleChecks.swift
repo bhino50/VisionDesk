@@ -58,32 +58,58 @@ func runCaptureLifecycleChecks(_ runner: CheckRunner) async {
         runner.expectEqual(starts, 0, "an explicit stop never leaves an automatic start queued")
     }
 
+    let available = HostSessionObservation(onConsole: true, screenLocked: false, displaysAsleep: false)
+
+    await runner.check("Rapid Start and Stop clicks never overlap two native preparations") {
+        let gate = CaptureCheckGate()
+        var active = 0, peak = 0, calls = 0
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in },
+                                   saveLANConfiguration: { _ in },
+                                   contentProvider: {
+                                       calls += 1; active += 1; peak = max(peak, active)
+                                       await gate.wait()
+                                       active -= 1
+                                       throw CheckError.preparationAbandoned
+                                   },
+                                   inventory: { [syntheticDisplay(1)] }, liveSession: { available })
+        for _ in 0..<10 { model.start(); await drainMainActor(rounds: 1); model.stop() }
+        runner.expectEqual(peak, 1, "only one native preparation may run at a time")
+        gate.open()
+        await drainMainActor()
+        runner.expectEqual(calls, 1, "a start that was stopped before its turn never prepares capture")
+        runner.expect(!model.busy && !model.sharing, "the last click was Stop")
+        model.start()
+        await settleUntil { calls == 2 }
+        runner.expectEqual(calls, 2, "a later Start still works")
+        await drainMainActor()
+        model.stop()
+    }
+
     await runner.check("An encoder failure during preparation remains latched for the whole pending session") {
         let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in },
-                                   saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in },
+                                   saveLANConfiguration: { _ in },
                                    contentProvider: { throw CheckError.preparationAbandoned },
-                                   inventory: { [syntheticDisplay(1)] })
+                                   inventory: { [syntheticDisplay(1)] }, liveSession: { available })
         model.busy = true
         let reason = "Test encoder unavailable; image updates remain available."
         model.degradeToImageUpdates(reason)
-        runner.expectEqual(model.videoFallbackReason, reason, "preparation must not discard a one-shot encoder failure")
+        runner.expectEqual(model.videoUnavailableGeneration, model.generation, "preparation must not discard a one-shot encoder failure")
         runner.expectEqual(model.status, reason, "the owner sees why video fell back")
-        runner.expect(!model.sendingH264, "the pending session remains on image updates")
         model.stop()
         model.start()
-        runner.expect(model.videoFallbackReason == nil, "a deliberate new session gets a fresh encoder attempt")
+        runner.expect(model.videoUnavailableGeneration != model.generation, "a deliberate new session gets a fresh encoder attempt")
         model.stop()
     }
 
     await runner.check("A late encoder failure after Stop cannot revive or change sharing") {
         let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in },
-                                   saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in },
+                                   saveLANConfiguration: { _ in },
                                    contentProvider: { throw CheckError.preparationAbandoned },
-                                   inventory: { [syntheticDisplay(1)] })
+                                   inventory: { [syntheticDisplay(1)] }, liveSession: { available })
         model.stop()
         let status = model.status
         model.degradeToImageUpdates("Late failure")
-        runner.expect(model.videoFallbackReason == nil, "inactive sessions ignore encoder callbacks")
+        runner.expect(model.videoUnavailableGeneration == nil, "inactive sessions ignore encoder callbacks")
         runner.expectEqual(model.status, status, "a stopped session keeps the Stop result")
         runner.expect(!model.sharing && !model.busy, "no capture was restarted")
     }

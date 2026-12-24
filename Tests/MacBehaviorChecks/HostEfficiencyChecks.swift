@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import CoreImage
+import CoreVideo
 import DeskCore
 import DeskTransport
 import Foundation
@@ -11,9 +12,10 @@ import Foundation
 func runHostEfficiencyChecks(_ runner: CheckRunner) async {
     let ids: [UInt32] = [1, 2, 3, 4]
     let inventory = ids.map { syntheticDisplay($0) }
+    let available = HostSessionObservation(onConsole: true, screenLocked: false, displaysAsleep: false)
 
-    await runner.check("Image bursts redraw the companion at most once per watchdog tick") {
-        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned }, inventory: { inventory })
+    await runner.check("Image bursts update the reconnect cache without redrawing the companion") {
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned }, inventory: { inventory }, liveSession: { available })
         var publications = 0
         let observation = model.objectWillChange.sink { publications += 1 }
         defer { observation.cancel() }
@@ -23,16 +25,17 @@ func runHostEfficiencyChecks(_ runner: CheckRunner) async {
         }
         runner.expectEqual(publications, 0, "48 images must not redraw the companion 48 times")
         try? await Task.sleep(nanoseconds: 350_000_000)
-        runner.expect((1...2).contains(publications), "one refresh per tick carries every display, got \(publications)")
-        runner.expectEqual(Set(model.previews.keys), Set(ids), "every display has a thumbnail")
+        runner.expectEqual(publications, 0, "the companion has no thumbnail view to refresh")
+        runner.expectEqual(Set(model.latestFrames.keys), Set(ids), "reconnecting headsets have a JPEG for every display")
         for id in ids {
-            runner.expectEqual(model.previews[id].map { Int($0.size.width) }, 16 + 11 * 4 + Int(id), "display \(id) shows its newest image")
+            let width = model.latestFrames[id].flatMap(NSImage.init(data:)).map { Int($0.size.width) }
+            runner.expectEqual(width, 16 + 11 * 4 + Int(id), "display \(id) retains its newest image")
         }
         model.stop()
     }
 
-    await runner.check("An idle repeat still reaches the headset but never redraws an identical thumbnail") {
-        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned }, inventory: { inventory })
+    await runner.check("An idle repeat still reaches the headset without redrawing the companion") {
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned }, inventory: { inventory }, liveSession: { available })
         var deliveries = 0
         let delivered = model.imageDelivered.sink { _ in deliveries += 1 }
         defer { delivered.cancel() }
@@ -44,7 +47,7 @@ func runHostEfficiencyChecks(_ runner: CheckRunner) async {
         defer { observation.cancel() }
         for _ in 0..<5 { model.deliverImage(image, displayID: 1) }
         try? await Task.sleep(nanoseconds: 350_000_000)
-        runner.expectEqual(publications, 0, "the same image is not decoded and redrawn again")
+        runner.expectEqual(publications, 0, "an idle image does not redraw the companion")
         runner.expectEqual(deliveries, 6, "every delivery, repeats included, still proves capture is alive")
         let channel = DeskConnection(endpoint: .hostPort(host: "127.0.0.1", port: 1), key: PairingKey.generate())
         model.attach(channel)
@@ -55,7 +58,7 @@ func runHostEfficiencyChecks(_ runner: CheckRunner) async {
     }
 
     await runner.check("Encoded-frame accounting never redraws the companion") {
-        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned }, inventory: { inventory })
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned }, inventory: { inventory }, liveSession: { available })
         var publications = 0
         let observation = model.objectWillChange.sink { publications += 1 }
         defer { observation.cancel() }
@@ -75,15 +78,16 @@ func runHostEfficiencyChecks(_ runner: CheckRunner) async {
         runner.expectEqual(DisplayCapture.previewInterval(isDeliveringVideo: false, isHeadsetAttached: false, isVideoCapture: true), preview, "idle video capture")
         runner.expectEqual(DisplayCapture.previewInterval(isDeliveringVideo: true, isHeadsetAttached: false, isVideoCapture: true), preview, "idle, video flag stale")
         runner.expectEqual(DisplayCapture.previewInterval(isDeliveringVideo: false, isHeadsetAttached: false, isVideoCapture: false), preview, "idle legacy capture")
+        runner.expectEqual(DisplayCapture.previewInterval(isDeliveringVideo: true, isHeadsetAttached: true, isVideoCapture: true), .infinity, "active video delivery pauses JPEG previews")
         let idleEncodesPerSecond = Double(DeskMessage.maximumSharedDisplays) / preview
         let previousIdleEncodesPerSecond = Double(DeskMessage.maximumSharedDisplays) / live
         runner.expect(idleEncodesPerSecond <= 8, "four idle displays encode at most 8 JPEGs a second")
         print("      idle JPEG budget, four displays: \(Int(idleEncodesPerSecond))/s (was \(Int(previousIdleEncodesPerSecond))/s)")
 
+        let keepAwake = KeepAwakeRecorder()
         let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, remoteConfiguration: checkRemoteConfiguration, localAddresses: checkLocalAddresses, loadRemoteKey: { PairingKey.generate() },
-                                   saveRemoteConfiguration: { _ in },
                                    contentProvider: { throw CheckError.preparationAbandoned }, inventory: { inventory },
-                                   keepAwake: KeepAwakeRecorder().hold)
+                                   liveSession: { available }, keepAwake: keepAwake.hold)
         runner.expect(!model.isHeadsetAttached, "a fresh host has no headset")
         runner.expectEqual(model.imageInterval, preview, "idle: preview cadence")
         let channel = DeskConnection(endpoint: .hostPort(host: "127.0.0.1", port: 1), key: PairingKey.generate())
@@ -98,7 +102,7 @@ func runHostEfficiencyChecks(_ runner: CheckRunner) async {
     }
 
     await runner.check("Refreshing an unchanged inventory publishes nothing") {
-        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned }, inventory: { inventory })
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned }, inventory: { inventory }, liveSession: { available })
         var publications = 0
         let observation = model.objectWillChange.sink { publications += 1 }
         defer { observation.cancel() }
@@ -128,28 +132,43 @@ func runHostEfficiencyChecks(_ runner: CheckRunner) async {
         print("      idle four-display encode time: \(milliseconds(cost * 48)) ms/s at 48/s, \(milliseconds(cost * 8)) ms/s at 8/s")
     }
 
-    await runner.check("Drawing a thumbnail decodes the full image on the calling thread (cost measured)") {
-        guard let buffer = syntheticPixelBuffer(width: DisplayCapture.maximumWidth, height: 1_080),
-              let jpeg = DisplayCapture.encodeJPEG(buffer, context: CIContext(options: [.cacheIntermediates: false])),
-              let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 276, pixelsHigh: 155, bitsPerSample: 8,
-                                            samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
-                                            bytesPerRow: 0, bitsPerPixel: 0),
-              let graphics = NSGraphicsContext(bitmapImageRep: bitmap) else {
-            runner.expect(false, "synthetic thumbnail fixtures are required"); return
+    await runner.check("The production JPEG encoder handles an NV12 frame for video fallback") {
+        let width = 320
+        let height = 180
+        var created: CVPixelBuffer?
+        let attributes = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault, width, height,
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, attributes, &created
+        )
+        guard status == kCVReturnSuccess, let buffer = created else {
+            runner.expect(false, "an NV12 pixel buffer is required (status \(status))"); return
         }
-        var samples: [Double] = []
-        for _ in 0..<12 {
-            let started = ProcessInfo.processInfo.systemUptime
-            guard let image = NSImage(data: jpeg) else { runner.expect(false, "the JPEG must decode"); return }
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = graphics
-            image.draw(in: NSRect(x: 0, y: 0, width: 276, height: 155))
-            NSGraphicsContext.restoreGraphicsState()
-            samples.append((ProcessInfo.processInfo.systemUptime - started) * 1_000)
+        CVPixelBufferLockBaseAddress(buffer, [])
+        if let yPlane = CVPixelBufferGetBaseAddressOfPlane(buffer, 0),
+           let uvPlane = CVPixelBufferGetBaseAddressOfPlane(buffer, 1) {
+            let yStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+            let yHeight = CVPixelBufferGetHeightOfPlane(buffer, 0)
+            let yBytes = yPlane.assumingMemoryBound(to: UInt8.self)
+            for y in 0..<yHeight {
+                memset(yBytes.advanced(by: y * yStride), Int32(40 + (y * 180) / max(1, yHeight)), min(width, yStride))
+            }
+            let uvStride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
+            let uvHeight = CVPixelBufferGetHeightOfPlane(buffer, 1)
+            let uvBytes = uvPlane.assumingMemoryBound(to: UInt8.self)
+            for y in 0..<uvHeight {
+                memset(uvBytes.advanced(by: y * uvStride), 128, min(width, uvStride))
+            }
         }
-        let cost = median(samples)
-        runner.expect(cost > 0, "decoding and drawing takes measurable time")
-        print("      one 1920x1080 thumbnail decode+draw: median \(milliseconds(cost)) ms")
-        print("      main-thread thumbnail time: \(milliseconds(cost * 48)) ms/s at 48 refreshes/s, at most \(milliseconds(cost * 16)) ms/s now (4 ticks x 4 displays)")
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        let context = CIContext(options: [.cacheIntermediates: false])
+        guard let jpeg = DisplayCapture.encodeJPEG(buffer, context: context) else {
+            runner.expect(false, "the encoder must produce a JPEG from an NV12 buffer"); return
+        }
+        runner.expect(jpeg.count > 0 && jpeg.count <= DeskMessage.maximumJPEGBytes, "the NV12 JPEG fits the wire bound, got \(jpeg.count) bytes")
+        let rep = NSBitmapImageRep(data: jpeg)
+        runner.expectEqual(rep?.pixelsWide, width, "the NV12 JPEG preserves pixel width")
+        runner.expectEqual(rep?.pixelsHigh, height, "the NV12 JPEG preserves pixel height")
     }
+
 }

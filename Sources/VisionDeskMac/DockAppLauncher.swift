@@ -16,13 +16,19 @@ final class DockAppLauncher {
     private let route: Route
     private var identities: [URL: String] = [:]
     private var allowed: [String: URL] = [:]
+    typealias IconRenderer = @Sendable (URL) -> Data?
+    private let renderIcon: IconRenderer
+    private var icons: [URL: (modified: Date?, png: Data?)] = [:]
+    private var renderingIcons = Set<URL>()
 
     init(discover: @escaping @MainActor () -> [URL] = DockAppLauncher.installedDockApps,
          open: @escaping @MainActor (URL, @escaping @MainActor (pid_t?) -> Void) -> Void = DockAppLauncher.openApplication,
-         route: @escaping Route = DockWindowRouter.place) {
-        self.discover = discover; self.open = open; self.route = route
+         route: @escaping Route = DockWindowRouter.place,
+         renderIcon: @escaping IconRenderer = DockAppLauncher.icon) {
+        self.discover = discover; self.open = open; self.route = route; self.renderIcon = renderIcon
     }
 
+    /// Names and launch identifiers now, with whichever icons `loadMissingIcons` already has.
     func catalog() -> [DockAppInfo] {
         var entries: [Entry] = []
         var seen = Set<URL>()
@@ -31,13 +37,44 @@ final class DockAppLauncher {
             let name = Self.applicationName(at: url)
             let id = identities[url] ?? UUID().uuidString
             identities[url] = id
-            let info = DockAppInfo(id: id, name: name, iconPNG: Self.icon(for: url))
+            let info = DockAppInfo(id: id, name: name, iconPNG: icons[url]?.png)
             guard info.isValid else { continue }
             entries.append(Entry(info: info, url: url))
             if entries.count == DeskMessage.maximumDockApps { break }
         }
         allowed = Dictionary(uniqueKeysWithValues: entries.map { ($0.info.id, $0.url) })
         return entries.map(\.info)
+    }
+
+    /// Rendering a full Dock takes about half a second, long enough to stall video, so it never
+    /// runs on the main thread. Returns whether the listed apps have new icons to send.
+    func loadMissingIcons() async -> Bool {
+        let missing = allowed.values.compactMap { url -> (URL, Date?)? in
+            let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            if renderingIcons.contains(url) { return nil }
+            if let icon = icons[url], icon.modified == modified { return nil }
+            return (url, modified)
+        }
+        guard !missing.isEmpty else { return false }
+        renderingIcons.formUnion(missing.map(\.0))
+        let rendered = await Task.detached(priority: .utility) { [renderIcon] in
+            missing.map { url, modified in (url, modified, autoreleasepool { renderIcon(url) }) }
+        }.value
+        renderingIcons.subtract(missing.map(\.0))
+        var changed = false
+        for (url, modified, png) in rendered {
+            if icons[url]?.png != png { changed = true }
+            icons[url] = (modified, png)
+        }
+        return changed
+    }
+
+    func withLoadedIcons(_ apps: [DockAppInfo]) -> [DockAppInfo] {
+        apps.map { app in
+            var app = app
+            if let url = allowed[app.id], let icon = icons[url] { app.iconPNG = icon.png }
+            return app
+        }
     }
 
     func launch(id: String, completion: @escaping @MainActor (Bool) -> Void) {
@@ -77,12 +114,15 @@ final class DockAppLauncher {
 
     static func validatedApplication(_ candidate: URL) -> URL? {
         guard candidate.isFileURL else { return nil }
-        let url = candidate.standardizedFileURL.resolvingSymlinksInPath()
-        guard url.pathExtension.lowercased() == "app", let bundle = Bundle(url: url),
-              bundle.bundleURL.standardizedFileURL == url,
-              let executable = bundle.executableURL,
-              FileManager.default.isExecutableFile(atPath: executable.path) else { return nil }
-        return url
+        let url = candidate.resolvingSymlinksInPath().standardizedFileURL
+        guard url.pathExtension.lowercased() == "app", let bundle = Bundle(url: url) else { return nil }
+        let bundleURL = bundle.bundleURL.resolvingSymlinksInPath().standardizedFileURL
+        guard bundleURL.path == url.path, let executable = bundle.executableURL else { return nil }
+        let resolvedExecutable = executable.resolvingSymlinksInPath().standardizedFileURL
+        let bundlePrefix = bundleURL.path.hasSuffix("/") ? bundleURL.path : bundleURL.path + "/"
+        guard resolvedExecutable.path.hasPrefix(bundlePrefix),
+              FileManager.default.isExecutableFile(atPath: resolvedExecutable.path) else { return nil }
+        return bundleURL
     }
 
     static func installedDockApps() -> [URL] {
@@ -109,7 +149,7 @@ final class DockAppLauncher {
         }
     }
 
-    private static func icon(for url: URL) -> Data? {
+    nonisolated static func icon(for url: URL) -> Data? {
         let source = NSWorkspace.shared.icon(forFile: url.path)
         guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 64, pixelsHigh: 64,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -140,8 +180,8 @@ enum DockWindowPlacement {
 @MainActor
 enum DockWindowRouter {
     static func place(pid: pid_t, url: URL, display: DisplayInfo, canRoute: @escaping DockAppLauncher.RoutingAuthorization, completion: @escaping @MainActor (Bool) -> Void) {
-        guard canRoute(), AXIsProcessTrusted(), CGDisplayIsOnline(display.id) != 0,
-              NSRunningApplication(processIdentifier: pid)?.bundleURL?.resolvingSymlinksInPath().standardizedFileURL == url,
+        guard canRoute(), AXIsProcessTrusted(), InputOutput.isOnlineDisplay(display.id),
+              NSRunningApplication(processIdentifier: pid)?.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path == url.path,
               let screen = NSScreen.screens.first(where: { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display.id }) else {
             completion(false); return
         }
@@ -152,7 +192,7 @@ enum DockWindowRouter {
                             y: display.originY + screen.frame.maxY - visible.maxY,
                             width: visible.width, height: visible.height)
         let authorize: DockAppLauncher.RoutingAuthorization = {
-            canRoute() && NSRunningApplication(processIdentifier: pid)?.bundleURL?.resolvingSymlinksInPath().standardizedFileURL == url
+            canRoute() && NSRunningApplication(processIdentifier: pid)?.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path == url.path
         }
         Task {
             let moved = await Task.detached(priority: .userInitiated) {
@@ -167,13 +207,20 @@ enum DockWindowRouter {
         return AXUIElementCopyAttributeValue(element, name, &value) == .success ? value : nil
     }
 
+    nonisolated static func axElements(from raw: CFTypeRef?) -> [AXUIElement] {
+        guard let raw, CFGetTypeID(raw) == CFArrayGetTypeID(), let items = raw as? [AnyObject] else { return [] }
+        return items.compactMap { item in
+            CFGetTypeID(item) == AXUIElementGetTypeID() ? unsafeBitCast(item, to: AXUIElement.self) : nil
+        }
+    }
+
     private nonisolated static func moveWindow(pid: pid_t, displayID: UInt32, visible: CGRect, authorize: @escaping DockAppLauncher.RoutingAuthorization) async -> Bool {
         let application = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(application, 0.2)
         let deadline = ProcessInfo.processInfo.systemUptime + 2
         while ProcessInfo.processInfo.systemUptime < deadline {
-            guard CGDisplayIsOnline(displayID) != 0, AXIsProcessTrusted(), await authorize() else { return false }
-            let windows = attribute(application, kAXWindowsAttribute as CFString) as? [AXUIElement] ?? []
+            guard InputOutput.isOnlineDisplay(displayID), AXIsProcessTrusted(), await authorize() else { return false }
+            let windows = axElements(from: attribute(application, kAXWindowsAttribute as CFString))
             var normal: [AXUIElement] = []
             var main: AXUIElement?
             for window in windows.prefix(8) {
@@ -195,25 +242,31 @@ enum DockWindowRouter {
                           attribute(window, kAXMinimizedAttribute as CFString) as? Bool != true else { return false }
                 }
                 guard await authorize() else { return false }
-                var desiredSize = frame.size, desiredPosition = frame.origin
-                guard let resized = AXValueCreate(.cgSize, &desiredSize),
-                      let positioned = AXValueCreate(.cgPoint, &desiredPosition) else { continue }
-                _ = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, resized)
-                guard AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, positioned) == .success,
-                      let actualPosition = attribute(window, kAXPositionAttribute as CFString),
-                      let actualSize = attribute(window, kAXSizeAttribute as CFString),
-                      CFGetTypeID(actualPosition) == AXValueGetTypeID(), CFGetTypeID(actualSize) == AXValueGetTypeID() else { continue }
-                var point = CGPoint.zero, measured = CGSize.zero
-                guard AXValueGetValue(actualPosition as! AXValue, .cgPoint, &point),
-                      AXValueGetValue(actualSize as! AXValue, .cgSize, &measured),
-                      visible.insetBy(dx: -2, dy: -2).contains(CGRect(origin: point, size: measured)),
-                      attribute(window, kAXMinimizedAttribute as CFString) as? Bool != true else { continue }
-                guard await authorize() else { return false }
-                _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-                return true
+                if attemptPlacement(of: window, frame: frame, visible: visible) {
+                    guard await authorize() else { return false }
+                    _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+                    return true
+                }
             }
             do { try await Task.sleep(nanoseconds: 100_000_000) } catch { return false }
         }
         return false
+    }
+
+    private nonisolated static func attemptPlacement(of window: AXUIElement, frame: CGRect, visible: CGRect) -> Bool {
+        var desiredSize = frame.size, desiredPosition = frame.origin
+        guard let resized = AXValueCreate(.cgSize, &desiredSize),
+              let positioned = AXValueCreate(.cgPoint, &desiredPosition) else { return false }
+        _ = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, resized)
+        guard AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, positioned) == .success,
+              let actualPosition = attribute(window, kAXPositionAttribute as CFString),
+              let actualSize = attribute(window, kAXSizeAttribute as CFString),
+              CFGetTypeID(actualPosition) == AXValueGetTypeID(), CFGetTypeID(actualSize) == AXValueGetTypeID() else { return false }
+        var point = CGPoint.zero, measured = CGSize.zero
+        guard AXValueGetValue(actualPosition as! AXValue, .cgPoint, &point),
+              AXValueGetValue(actualSize as! AXValue, .cgSize, &measured),
+              visible.insetBy(dx: -2, dy: -2).contains(CGRect(origin: point, size: measured)),
+              attribute(window, kAXMinimizedAttribute as CFString) as? Bool != true else { return false }
+        return true
     }
 }

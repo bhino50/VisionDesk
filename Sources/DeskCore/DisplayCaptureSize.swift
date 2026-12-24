@@ -18,11 +18,13 @@ public struct DisplayCaptureSize: Equatable, Sendable {
         }
     }
 
-    public static let maximumWidth = 1_920
+    /// Compatible ceiling for callers that omit a profile. Capture sessions resolve their own.
+    public static let maximumWidth = DisplayQuality.Profile.efficient.maximumWidth
     public let width: Int
     public let height: Int
 
-    public init(pixelWidth: Int, aspectWidth: Int, aspectHeight: Int, format: Format) throws {
+    public init(pixelWidth: Int, aspectWidth: Int, aspectHeight: Int, format: Format,
+                quality: DisplayQuality.Profile = .efficient) throws {
         guard pixelWidth > 0, aspectWidth > 0, aspectHeight > 0 else {
             throw Failure.invalidSourceGeometry
         }
@@ -31,9 +33,12 @@ public struct DisplayCaptureSize: Equatable, Sendable {
         let block = format == .h264 ? 16 : 1
         let maximumDimension = format == .h264 ? min(4096, EncodedVideoFrame.maximumDimension)
                                               : EncodedVideoFrame.maximumDimension
-        // At most 1,920 candidates, independent of the source's magnitude. Descending integer
-        // widths retain the old size whenever it fits, including the existing odd-edge rounding.
-        for proposedWidth in stride(from: min(Self.maximumWidth, pixelWidth), through: minimum, by: -1) {
+        let maximumPixels = format == .h264
+            ? min(EncodedVideoFrame.maximumPixels, H264DecoderBudget.perStreamLimit / H264Geometry.bytesPerCodedPixel)
+            : EncodedVideoFrame.maximumPixels
+        // At most 2,560 candidates, independent of the source's magnitude. Descending integer
+        // widths preserve aspect and the existing odd-edge rounding within either profile.
+        for proposedWidth in stride(from: min(quality.maximumWidth, pixelWidth), through: minimum, by: -1) {
             let proposedHeight = Double(proposedWidth) * Double(aspectHeight) / Double(aspectWidth)
             // Bound the floating-point value before converting to Int. Rounding removes less
             // than quantum pixels; neither extreme ratios nor padding may overflow.
@@ -43,13 +48,13 @@ public struct DisplayCaptureSize: Equatable, Sendable {
             let truncatedHeight = Int(proposedHeight)
             let height = truncatedHeight - truncatedHeight % quantum
             guard width >= minimum, height >= minimum else { break }
-            // H.264 allocates complete 16×16 macroblocks even when its visible crop fits.
-            // JPEG-only capture has no coded padding, but shares the decoded-pixel budget.
+            // H.264 allocates complete 16×16 macroblocks and must fit one decoder stream reservation.
+            // JPEG-only capture has no coded padding, and uses the decoded-pixel budget directly.
             let codedWidth = (width + block - 1) / block * block
             let codedHeight = (height + block - 1) / block * block
             guard codedWidth <= maximumDimension,
                   codedHeight <= maximumDimension,
-                  codedWidth <= EncodedVideoFrame.maximumPixels / codedHeight else { continue }
+                  codedWidth <= maximumPixels / codedHeight else { continue }
             self.width = width
             self.height = height
             return

@@ -5,6 +5,7 @@ enum FrameError: Error, Equatable {
     case invalidLength
     case truncated
     case invalidMessage
+    case exceedsByteBudget
     /// Only screen content has a binary body. Control messages stay JSON.
     case unsupportedBinaryKind
 }
@@ -51,11 +52,18 @@ enum FrameCodec {
             && message.displays == nil && message.videoCodec == nil && message.wireFormat == nil
             && message.x == nil && message.y == nil && message.action == nil && message.text == nil
             && message.deltaX == nil && message.deltaY == nil
-            && message.status == nil && message.controlEnabled == nil
+            && message.status == nil && message.controlEnabled == nil && message.testMode == nil
     }
 
-    static func encode(_ message: DeskMessage) throws -> Data {
+    static func encode(_ message: DeskMessage, byteBudget: Int = .max) throws -> Data {
         guard message.isValid else { throw FrameError.invalidMessage }
+        // Before negotiation and with older peers, a full display queue should not
+        // force the main actor to base64-encode a frame it cannot possibly send.
+        // The payload alone gives a lower bound. framed() checks the exact size.
+        if let bytes = message.jpeg?.count ?? message.video?.payload.count,
+           headerLength + 4 * ((bytes + 2) / 3) > byteBudget {
+            throw FrameError.exceedsByteBudget
+        }
         let body: Data
         do {
             let encoder = JSONEncoder()
@@ -64,33 +72,32 @@ enum FrameCodec {
         } catch {
             throw FrameError.invalidMessage
         }
-        return try framed(body)
+        return try framed(body, byteBudget: byteBudget)
     }
 
     /// Encodes screen content without base64 or JSON. Throws for anything else, so control can
     /// never reach a peer in a format the protocol does not require it to understand.
-    static func encodeBinary(_ message: DeskMessage) throws -> Data {
+    static func encodeBinary(_ message: DeskMessage, byteBudget: Int = .max) throws -> Data {
         guard supportsBinaryBody(message) else { throw FrameError.unsupportedBinaryKind }
         guard message.isValid, let displayID = message.displayID else { throw FrameError.invalidMessage }
-        let body: Data
         if message.kind == "frame" {
             guard let jpeg = message.jpeg else { throw FrameError.invalidMessage }
-            body = try binaryBody(kind: .jpegFrame, displayID: displayID, width: 0, height: 0,
-                                  sequence: 0, isKeyframe: false, payload: jpeg, sps: nil, pps: nil)
+            return try binaryFrame(kind: .jpegFrame, displayID: displayID, width: 0, height: 0,
+                                   sequence: 0, isKeyframe: false, payload: jpeg, sps: nil, pps: nil, byteBudget: byteBudget)
         } else {
             guard let video = message.video,
                   let width = UInt32(exactly: video.width),
                   let height = UInt32(exactly: video.height) else { throw FrameError.invalidMessage }
-            body = try binaryBody(kind: .videoFrame, displayID: displayID, width: width, height: height,
-                                  sequence: video.sequence, isKeyframe: video.isKeyframe,
-                                  payload: video.payload, sps: video.sps, pps: video.pps)
+            return try binaryFrame(kind: .videoFrame, displayID: displayID, width: width, height: height,
+                                   sequence: video.sequence, isKeyframe: video.isKeyframe,
+                                   payload: video.payload, sps: video.sps, pps: video.pps,
+                                   byteBudget: byteBudget)
         }
-        return try framed(body)
     }
 
     static func payloadLength(from header: Data) throws -> Int {
         guard header.count == headerLength else { throw FrameError.truncated }
-        let length = header.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        let length = header.withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(as: UInt32.self)) }
         guard (1...UInt32(maximumPayloadLength)).contains(length) else { throw FrameError.invalidLength }
         return Int(length)
     }
@@ -113,40 +120,49 @@ enum FrameCodec {
         }
     }
 
-    private static func isBinaryBody(_ body: Data) -> Bool {
+    static func isBinaryBody(_ body: Data) -> Bool {
         body.count >= binaryMagic.count && body.prefix(binaryMagic.count).elementsEqual(binaryMagic)
     }
 
-    private static func framed(_ body: Data) throws -> Data {
-        guard (1...maximumPayloadLength).contains(body.count) else { throw FrameError.invalidLength }
-        var frame = Data(capacity: headerLength + body.count)
+    private static func framedLength(bodyBytes: Int, byteBudget: Int) throws -> Int {
+        guard (1...maximumPayloadLength).contains(bodyBytes) else { throw FrameError.invalidLength }
+        let length = headerLength + bodyBytes
+        guard length <= byteBudget else { throw FrameError.exceedsByteBudget }
+        return length
+    }
+
+    private static func framed(_ body: Data, byteBudget: Int) throws -> Data {
+        var frame = Data(capacity: try framedLength(bodyBytes: body.count, byteBudget: byteBudget))
         append(UInt32(body.count), to: &frame)
         frame.append(body)
         return frame
     }
 
-    private static func binaryBody(kind: BodyKind, displayID: UInt32, width: UInt32, height: UInt32,
+    private static func binaryFrame(kind: BodyKind, displayID: UInt32, width: UInt32, height: UInt32,
                                    sequence: UInt64, isKeyframe: Bool, payload: Data,
-                                   sps: Data?, pps: Data?) throws -> Data {
+                                   sps: Data?, pps: Data?, byteBudget: Int) throws -> Data {
         guard let payloadLength = UInt32(exactly: payload.count),
               let spsLength = UInt16(exactly: sps?.count ?? 0),
               let ppsLength = UInt16(exactly: pps?.count ?? 0) else { throw FrameError.invalidLength }
-        var body = Data(capacity: binaryHeaderLength + payload.count + Int(spsLength) + Int(ppsLength))
-        body.append(binaryMagic)
-        body.append(kind.rawValue)
-        body.append(isKeyframe ? keyframeFlag : 0)
-        append(UInt16.zero, to: &body)
-        append(displayID, to: &body)
-        append(width, to: &body)
-        append(height, to: &body)
-        append(sequence, to: &body)
-        append(payloadLength, to: &body)
-        append(spsLength, to: &body)
-        append(ppsLength, to: &body)
-        body.append(payload)
-        if let sps { body.append(sps) }
-        if let pps { body.append(pps) }
-        return body
+        let length = binaryHeaderLength + payload.count + Int(spsLength) + Int(ppsLength)
+        // A slow display can exhaust its reservation. Refuse the frame before copying its payload.
+        var frame = Data(capacity: try framedLength(bodyBytes: length, byteBudget: byteBudget))
+        append(UInt32(length), to: &frame)
+        frame.append(binaryMagic)
+        frame.append(kind.rawValue)
+        frame.append(isKeyframe ? keyframeFlag : 0)
+        append(UInt16.zero, to: &frame)
+        append(displayID, to: &frame)
+        append(width, to: &frame)
+        append(height, to: &frame)
+        append(sequence, to: &frame)
+        append(payloadLength, to: &frame)
+        append(spsLength, to: &frame)
+        append(ppsLength, to: &frame)
+        frame.append(payload)
+        if let sps { frame.append(sps) }
+        if let pps { frame.append(pps) }
+        return frame
     }
 
     private static func decodeBinary(_ body: Data) throws -> DeskMessage {
@@ -177,7 +193,9 @@ enum FrameCodec {
         let payloadStart = body.startIndex + binaryHeaderLength
         let spsStart = payloadStart + Int(payloadLength)
         let ppsStart = spsStart + Int(spsLength)
-        let payload = Data(body[payloadStart..<spsStart])
+        // The payload occupies nearly the entire body, so share its immutable storage. Copy
+        // the small parameter sets because the decoder can retain them across many frames.
+        let payload = body[payloadStart..<spsStart]
         let sps = spsLength == 0 ? nil : Data(body[spsStart..<ppsStart])
         let pps = ppsLength == 0 ? nil : Data(body[ppsStart..<body.endIndex])
         let message: DeskMessage
@@ -204,7 +222,7 @@ enum FrameCodec {
     }
 
     /// Sequential big-endian reads over a body the caller has already bounds-checked. Mirroring
-    /// the append order in `binaryBody` keeps the two from drifting apart over hand-written
+    /// the append order in `binaryFrame` keeps the two from drifting apart over hand-written
     /// offsets.
     private struct BodyReader {
         private let body: Data
@@ -216,12 +234,9 @@ enum FrameCodec {
         }
 
         mutating func next<Value: FixedWidthInteger>(_ type: Value.Type) -> Value {
-            var value = Value.zero
-            for _ in 0..<MemoryLayout<Value>.size {
-                value = (value << 8) | Value(body[body.startIndex + consumed])
-                consumed += 1
-            }
-            return value
+            let value = body.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: consumed, as: Value.self) }
+            consumed += MemoryLayout<Value>.size
+            return Value(bigEndian: value)
         }
     }
 }

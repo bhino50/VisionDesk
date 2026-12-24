@@ -87,6 +87,7 @@ mkdir -p "$MAC_APP/Contents/Resources/ThirdPartyLicenses"
 cp "$SOURCE_DIR/docs/third-party/ENIGO-LICENSE.txt" "$MAC_APP/Contents/Resources/ThirdPartyLicenses/ENIGO-LICENSE.txt"
 cp "$SOURCE_DIR/LICENSE" "$MAC_APP/Contents/Resources/LICENSE"
 cp "$SOURCE_DIR/script/resources/VisionDesk.icns" "$MAC_APP/Contents/Resources/VisionDesk.icns"
+cp "$SOURCE_DIR/script/MacPrivacyInfo.xcprivacy" "$MAC_APP/Contents/Resources/PrivacyInfo.xcprivacy"
 
 # Xcode accepts a build-setting value as one argument. Its individual compiler arguments are
 # already whitespace-free because compilation uses the neutral temporary source root.

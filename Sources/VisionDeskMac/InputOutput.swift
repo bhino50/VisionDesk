@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import DeskCore
 
 /// Answers "may this process post input events right now", caching only the expensive half.
@@ -63,13 +64,15 @@ struct InputPermissionCache {
 }
 
 /// Preserve small continuous scroll deltas across packets instead of rounding each away.
-/// The remainder stays below half a pixel, so this never becomes an input backlog.
+/// The remainder stays within half a pixel, so this never becomes an input backlog.
 struct ScrollRemainder {
     private var x: Double = 0
     private var y: Double = 0
     mutating func take(x deltaX: Double?, y deltaY: Double?) -> (x: Int32, y: Int32) {
         func step(_ delta: Double?, remainder: inout Double) -> Int32 {
-            guard let delta, delta.isFinite else { return 0 }
+            // A half-pixel remainder belongs to the next movement on this axis.
+            // Rounding it again on a zero delta would alternate between -1 and +1.
+            guard let delta, delta.isFinite, delta != 0 else { return 0 }
             let sum = min(2_000, max(-2_000, delta)) + remainder
             let rounded = min(2_000, max(-2_000, sum.rounded()))
             remainder = sum - rounded
@@ -127,10 +130,11 @@ final class InputOutput {
     private let displayBounds: (UInt32) -> CGRect?
     private let uptime: () -> TimeInterval
     private var workBudget = InputWorkBudget()
+    private var cachedLetterLayout: (id: String, keyboardType: UInt32, codes: [Character: CGKeyCode])?
 
     init(diagnosticTag: Int64 = 0, permission: InputPermissionCache = InputPermissionCache(),
          eventSink: @escaping (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) },
-         displayBounds: @escaping (UInt32) -> CGRect? = { CGDisplayIsOnline($0) != 0 ? CGDisplayBounds($0) : nil },
+         displayBounds: @escaping (UInt32) -> CGRect? = { InputOutput.isOnlineDisplay($0) ? CGDisplayBounds($0) : nil },
          uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.eventSink = eventSink
         self.displayBounds = displayBounds
@@ -158,6 +162,10 @@ final class InputOutput {
     /// watchdog can never be left waiting on a drag that has already ended.
     func release() {
         if held { post(.leftMouseUp, point: currentPoint(), clickCount: clickCount) }
+        clearHold()
+    }
+
+    private func clearHold() {
         resetClicks()
         held = false
         dragStarted = nil
@@ -168,8 +176,16 @@ final class InputOutput {
 
     @discardableResult
     func apply(_ message: DeskMessage) -> ApplicationResult {
-        guard message.isValid, hasPermission, let id = message.displayID,
-              let bounds = displayBounds(id) else { return .rejected }
+        guard message.isValid, message.kind == "input" else { return .rejected }
+        let allowed = hasPermission
+        let id = message.displayID
+        let bounds = allowed ? id.flatMap(displayBounds).flatMap({ Self.isValidBounds($0) ? $0 : nil }) : nil
+        guard allowed, let id, let bounds else {
+            if message.action == "leftUp", held {
+                if allowed { release() } else { clearHold() }
+            }
+            return .rejected
+        }
         // Reserve the entire operation before constructing/posting any events, so rejected
         // text cannot be partially typed and click/key pairs cannot be left half-finished.
         let chunks = message.action == "text" ? Self.textChunks(message.text ?? "") : []
@@ -177,6 +193,7 @@ final class InputOutput {
         switch message.action {
         case "text": cost = chunks.count * 2
         case "doubleClick": cost = 6 // possible drag release + move + two click pairs
+        case "primaryClick": cost = 3
         case "rightClick": cost = 4
         case "leftDown", "scroll", "key": cost = 2
         case "leftUp": cost = 0 // safety release must remain available after exhaustion
@@ -196,17 +213,24 @@ final class InputOutput {
                 clickDown = nil
                 completedClick = nil
             }
-            post(isDragging() ? .leftMouseDragged : .mouseMoved, point: point)
-        case "leftDown":
+            guard post(isDragging() ? .leftMouseDragged : .mouseMoved, point: point) else { return .rejected }
+        case "primaryClick", "leftDown":
             guard let point, !held else { return .rejected }
-            // Enigo takes the button down at the cursor's current location, after a separate
-            // move, so the view under the pointer sees the hover before the press.
-            post(.mouseMoved, point: point)
             let stamp = uptime()
             if let previous = completedClick, stamp >= previous.at,
                stamp - previous.at <= NSEvent.doubleClickInterval, Self.near(previous.point, point) {
                 clickCount = min(previous.count, Int64.max - 1) + 1
             } else { clickCount = 1 }
+            if message.action == "primaryClick" {
+                // Construct the full pair before posting. A packet loss or
+                // disconnect cannot strand a button between down and up.
+                guard postAtomically([Step(.mouseMoved, point), Step(.leftMouseDown, point, .left, clickCount),
+                                      Step(.leftMouseUp, point, .left, clickCount)]) else { return .rejected }
+                clickDown = nil
+                completedClick = (point, stamp, clickCount)
+                return .posted
+            }
+            post(.mouseMoved, point: point)
             guard post(.leftMouseDown, point: point, clickCount: clickCount) else { return .rejected }
             clickDown = (point, stamp)
             completedClick = nil
@@ -216,7 +240,8 @@ final class InputOutput {
             guard held else { return .rejected }
             let releasePoint = point ?? currentPoint()
             let stamp = uptime()
-            if post(.leftMouseUp, point: releasePoint, clickCount: clickCount),
+            let posted = post(.leftMouseUp, point: releasePoint, clickCount: clickCount)
+            if posted,
                let down = clickDown, Self.near(down.point, releasePoint), stamp >= down.at,
                stamp - down.at <= NSEvent.doubleClickInterval {
                 completedClick = (down.point, down.at, clickCount)
@@ -224,23 +249,24 @@ final class InputOutput {
             clickDown = nil
             held = false
             dragStarted = nil
+            return posted ? .posted : .rejected
         case "rightClick":
             guard let point else { return .rejected }
             release()
             post(.mouseMoved, point: point)
-            postAtomically([Step(.rightMouseDown, point, .right), Step(.rightMouseUp, point, .right)])
+            guard postAtomically([Step(.rightMouseDown, point, .right), Step(.rightMouseUp, point, .right)]) else { return .rejected }
         case "doubleClick":
             guard let point else { return .rejected }
             release()
             post(.mouseMoved, point: point)
             // Both halves of each pair carry the native count, including the initial click.
-            postAtomically((1...2).flatMap { count in
+            guard postAtomically((1...2).flatMap { count in
                 [Step(.leftMouseDown, point, .left, count), Step(.leftMouseUp, point, .left, count)]
-            })
+            }) else { return .rejected }
         case "scroll":
             completedClick = nil; clickDown = nil
             if scrollDisplay != id { scrollRemainder = ScrollRemainder(); scrollDisplay = id }
-            scroll(deltaX: message.deltaX, deltaY: message.deltaY, point: point)
+            guard scroll(deltaX: message.deltaX, deltaY: message.deltaY, point: point) else { return .rejected }
         case "text":
             completedClick = nil; clickDown = nil
             for chunk in chunks {
@@ -249,8 +275,8 @@ final class InputOutput {
         case "key":
             completedClick = nil; clickDown = nil
             guard let name = message.text, let shortcut = Self.keys[name] else { return .rejected }
-            guard press(code: shortcut.0, flags: shortcut.1) else { return .uncertain }
-        default: break
+            guard press(code: keyCode(for: name, fallback: shortcut.0), flags: shortcut.1) else { return .uncertain }
+        default: return .rejected
         }
         return .posted
     }
@@ -284,19 +310,20 @@ final class InputOutput {
         return false
     }
 
-    private func scroll(deltaX: Double?, deltaY: Double?, point: CGPoint?) {
+    private func scroll(deltaX: Double?, deltaY: Double?, point: CGPoint?) -> Bool {
         let units = scrollRemainder.take(x: deltaX, y: deltaY)
         let wheelY = units.y
         let wheelX = units.x
-        guard wheelY != 0 || wheelX != 0 else { return }
+        guard wheelY != 0 || wheelX != 0 else { return true }
         // Enigo never moves the pointer to scroll. Only an explicitly addressed point moves it,
         // so a scroll aimed at another display cannot drag the cursor across screens.
         if let point { post(isDragging() ? .leftMouseDragged : .mouseMoved, point: point) }
         // wheel1 is vertical and wheel2 is horizontal, matching Enigo's wheel-count usage.
         guard let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
-                                  wheel1: wheelY, wheel2: wheelX, wheel3: 0) else { return }
+                                  wheel1: wheelY, wheel2: wheelX, wheel3: 0) else { return false }
         event.flags = []
         eventSink(event)
+        return true
     }
 
     static let holdReconcileGrace: TimeInterval = 0.25
@@ -305,8 +332,21 @@ final class InputOutput {
     /// is the same point-space rectangle `CompanionModel` publishes as `DisplayInfo.originX`
     /// and `pointWidth`, so this agrees with `DisplayInfo.point(x:y:)`. Re-validating here keeps
     /// an unvalidated caller from pushing the pointer off every screen.
+    /// `CGDisplayIsOnline` returns `1` for `kCGNullDirectDisplay` (`0`) and `-1` (truthy under
+    /// `!= 0`) for invalid or disconnected display IDs on macOS 27, so match `== 1` explicitly.
+    nonisolated static func isOnlineDisplay(_ id: CGDirectDisplayID) -> Bool {
+        id != kCGNullDirectDisplay && CGDisplayIsOnline(id) == 1
+    }
+
+    private static func isValidBounds(_ bounds: CGRect) -> Bool {
+        !bounds.isNull && !bounds.isInfinite
+            && bounds.origin.x.isFinite && bounds.origin.y.isFinite
+            && bounds.size.width.isFinite && bounds.size.height.isFinite
+            && bounds.size.width > 0 && bounds.size.height > 0
+    }
+
     static func point(x: Double?, y: Double?, in bounds: CGRect) -> CGPoint? {
-        guard let x, let y, isNormalized(x), isNormalized(y) else { return nil }
+        guard let x, let y, isNormalized(x), isNormalized(y), isValidBounds(bounds) else { return nil }
         return CGPoint(x: bounds.minX + x * max(0, bounds.width - 1),
                        y: bounds.minY + y * max(0, bounds.height - 1))
     }
@@ -361,12 +401,121 @@ final class InputOutput {
         return chunks
     }
 
-    static let keys: [String: (CGKeyCode, CGEventFlags)] = [
-        "return": (36, []), "tab": (48, []), "escape": (53, []), "backspace": (51, []), "space": (49, []),
-        "left": (123, []), "right": (124, []), "down": (125, []), "up": (126, []),
-        "cmd+c": (8, .maskCommand), "cmd+v": (9, .maskCommand), "cmd+a": (0, .maskCommand),
-        "cmd+z": (6, .maskCommand), "cmd+shift+z": (6, [.maskCommand, .maskShift]), "cmd+space": (49, .maskCommand)
+    static let keys: [String: (CGKeyCode, CGEventFlags)] = {
+        var keys: [String: (CGKeyCode, CGEventFlags)] = [
+            "return": (36, []), "tab": (48, []), "escape": (53, []), "backspace": (51, []), "space": (49, []),
+            "left": (123, []), "right": (124, []), "down": (125, []), "up": (126, []),
+            "cmd+c": (8, .maskCommand), "cmd+v": (9, .maskCommand), "cmd+a": (0, .maskCommand),
+            "cmd+z": (6, .maskCommand), "cmd+shift+z": (6, [.maskCommand, .maskShift]), "cmd+space": (49, .maskCommand),
+            "cmd+x": (7, .maskCommand), "cmd+s": (1, .maskCommand), "cmd+f": (3, .maskCommand),
+            "shift+tab": (48, .maskShift), "delete": (117, []), "home": (115, []), "end": (119, []),
+            "pageUp": (116, []), "pageDown": (121, []),
+            "option+backspace": (51, .maskAlternate), "cmd+backspace": (51, .maskCommand),
+            "cmd+tab": (48, .maskCommand), "cmd+shift+tab": (48, [.maskCommand, .maskShift]),
+            "cmd+w": (13, .maskCommand), "cmd+t": (17, .maskCommand),
+            "cmd+r": (15, .maskCommand), "cmd+l": (37, .maskCommand),
+            "cmd+equal": (24, .maskCommand), "cmd+minus": (27, .maskCommand), "cmd+0": (29, .maskCommand),
+            // A real arrow key also sets Fn, and macOS registers these shortcuts that way.
+            "ctrl+up": (126, [.maskControl, .maskSecondaryFn]),
+            "ctrl+left": (123, [.maskControl, .maskSecondaryFn]),
+            "ctrl+right": (124, [.maskControl, .maskSecondaryFn])
+        ]
+        let modifiers: [(String, CGEventFlags)] = [
+            ("shift", .maskShift), ("option", .maskAlternate),
+            ("option+shift", [.maskAlternate, .maskShift]), ("cmd", .maskCommand),
+            ("cmd+shift", [.maskCommand, .maskShift])
+        ]
+        for direction in ["left", "right", "down", "up"] {
+            guard let code = keys[direction]?.0 else { continue }
+            for (name, flags) in modifiers { keys[name + "+" + direction] = (code, flags) }
+        }
+        return keys
+    }()
+
+    private static let shortcutLetters: [String: Character] = [
+        "cmd+a": "a", "cmd+s": "s", "cmd+f": "f", "cmd+z": "z",
+        "cmd+shift+z": "z", "cmd+x": "x", "cmd+c": "c", "cmd+v": "v",
+        "cmd+w": "w", "cmd+t": "t", "cmd+r": "r", "cmd+l": "l"
     ]
+    /// Zoom keys in order of preference: German and Spanish keyboards have "+" but no plain "=".
+    private static let shortcutSymbols: [String: [Character]] = ["cmd+equal": ["=", "+"], "cmd+minus": ["-"]]
+    private static let mappedSymbols = Set(shortcutSymbols.values.joined())
+    /// Virtual keycodes from here up are the number pad and function keys.
+    private static let firstKeypadCode: CGKeyCode = 65
+
+    /// Resolves a layout-sensitive shortcut (`cmd+a`, `cmd+equal`, etc.) against a
+    /// character-to-keycode map, falling back to `fallback` when absent or layout-independent.
+    static func resolvedKeyCode(for name: String, fallback: CGKeyCode,
+                                letterKeyCodes: [Character: CGKeyCode]) -> CGKeyCode {
+        if let symbols = shortcutSymbols[name] {
+            return symbols.lazy.compactMap { letterKeyCodes[$0] }.first ?? fallback
+        }
+        guard let letter = shortcutLetters[name], let mapped = letterKeyCodes[letter] else { return fallback }
+        return mapped
+    }
+
+    /// Scans virtual keycodes `0..<128` through a caller-supplied translator so non-QWERTY
+    /// shortcut mapping can be verified without changing the running Mac's keyboard layout.
+    static func buildLetterKeyCodes(translate: (CGKeyCode) -> String?) -> [Character: CGKeyCode] {
+        var map: [Character: CGKeyCode] = [:]
+        for raw in 0..<128 {
+            let code = CGKeyCode(raw)
+            guard let translated = translate(code)?.lowercased(),
+                  translated.unicodeScalars.count == 1,
+                  let scalar = translated.unicodeScalars.first,
+                  (UInt32(0x61)...UInt32(0x7A)).contains(scalar.value)
+                    || (mappedSymbols.contains(Character(scalar)) && code < firstKeypadCode) else { continue }
+            let letter = Character(scalar)
+            if map[letter] == nil { map[letter] = code }
+        }
+        return map
+    }
+
+    private func keyCode(for name: String, fallback: CGKeyCode) -> CGKeyCode {
+        guard Self.shortcutLetters[name] != nil || Self.shortcutSymbols[name] != nil else { return fallback }
+        return Self.resolvedKeyCode(for: name, fallback: fallback, letterKeyCodes: currentLetterKeyCodes())
+    }
+
+    private func currentLetterKeyCodes() -> [Character: CGKeyCode] {
+        guard let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let dataPtr = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return [:] }
+        let layoutID: String?
+        if let idPtr = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) {
+            let ref = Unmanaged<CFTypeRef>.fromOpaque(idPtr).takeUnretainedValue()
+            layoutID = CFGetTypeID(ref) == CFStringGetTypeID() ? (ref as? String) : nil
+        } else {
+            layoutID = nil
+        }
+        let keyboardType = UInt32(LMGetKbdType())
+        if let layoutID, let cached = cachedLetterLayout,
+           cached.id == layoutID, cached.keyboardType == keyboardType {
+            return cached.codes
+        }
+        let dataRef = Unmanaged<CFTypeRef>.fromOpaque(dataPtr).takeUnretainedValue()
+        guard CFGetTypeID(dataRef) == CFDataGetTypeID(), let data = dataRef as? Data else { return [:] }
+        let codes = Self.letterKeyCodes(from: data, keyboardType: keyboardType)
+        if let layoutID { cachedLetterLayout = (layoutID, keyboardType, codes) }
+        return codes
+    }
+
+    private static func letterKeyCodes(from layoutData: Data, keyboardType: UInt32) -> [Character: CGKeyCode] {
+        guard layoutData.count >= MemoryLayout<UCKeyboardLayout>.size else { return [:] }
+        // Translate with Command held so hybrid layouts like Dvorak-QWERTY ⌘ match macOS shortcuts.
+        let commandModifier = UInt32((cmdKey >> 8) & 0xFF)
+        return layoutData.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return [:] }
+            return buildLetterKeyCodes { code in
+                var deadKeyState: UInt32 = 0
+                var chars = [UniChar](repeating: 0, count: 4)
+                var length = 0
+                let status = UCKeyTranslate(base, code, UInt16(kUCKeyActionDown), commandModifier, keyboardType,
+                                            OptionBits(kUCKeyTranslateNoDeadKeysMask), &deadKeyState,
+                                            chars.count, &length, &chars)
+                guard status == noErr, length > 0 else { return nil }
+                return String(utf16CodeUnits: chars, count: length)
+            }
+        }
+    }
 
     /// Unicode events do not change the clipboard or depend on keyboard layout. Both halves are
     /// built before either is posted so a failure cannot leave the virtual key logically down.

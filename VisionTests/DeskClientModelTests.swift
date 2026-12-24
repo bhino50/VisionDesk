@@ -16,6 +16,53 @@ import XCTest
 /// prove physical Vision Pro hand-gesture input.
 @MainActor
 final class DeskClientModelTests: XCTestCase {
+    func testOnlyVisibleDedicatedWindowsRequestFullRateUntilClose() async throws {
+        let s = try await controllableSession()
+        defer { s.close() }
+        let first = UUID(), second = UUID()
+        let packets = { s.mac.received.compactMap(\.fullSizeDisplayIDs) }
+        XCTAssertTrue(packets().isEmpty)
+        XCTAssertTrue(s.mac.send(DeskMessage(kind: "capabilities", videoCodec: DeskMessage.supportedVideoCodec, windowPacing: true)))
+        try await waitUntil { packets().count == 1 }
+        s.model.updateScene(first, phase: .active, displayID: 1)
+        s.model.updateScene(first, phase: .inactive, displayID: 1)
+        s.model.updateScene(second, phase: .active, displayID: 1)
+        s.model.updateScene(first, phase: nil)
+        s.model.updateScene(second, phase: .background, displayID: 1)
+        s.model.updateScene(second, phase: .active, displayID: 1)
+        s.model.updateScene(second, phase: nil)
+        try await waitUntil { packets().count >= 5 }
+        XCTAssertEqual(packets(), [[], [1], [], [1], []])
+        XCTAssertTrue(s.mac.actions.isEmpty)
+    }
+
+    func testVideoReceiptAndSingleMessageClickRequireTheMatchingCompanion() async throws {
+        let session = try await controllableSession()
+        defer { session.close() }
+        let peer = session.mac
+        let model = session.model
+        XCTAssertTrue(peer.received.contains { $0.kind == "capabilities" && $0.frameFeedback == true && $0.atomicClicks == true })
+        XCTAssertFalse(model.pointer.supportsAtomicClicks)
+        let keyframe = try XCTUnwrap(H264Fixture.frames.first)
+        XCTAssertTrue(peer.sendVideo(keyframe))
+        try await waitUntil { model.display(id: 1)?.usesVideo == true && model.canControl(displayID: 1) }
+        XCTAssertFalse(peer.received.contains { $0.kind == "frameReceipt" })
+        XCTAssertTrue(peer.send(DeskMessage(kind: "capabilities", videoCodec: DeskMessage.supportedVideoCodec,
+                                           frameFeedback: true, atomicClicks: true)))
+        try await waitUntil { model.pointer.supportsAtomicClicks }
+        let next = try XCTUnwrap(H264Fixture.frames.dropFirst().first)
+        XCTAssertTrue(peer.sendVideo(next))
+        try await waitUntil { peer.received.contains { $0.kind == "frameReceipt" && $0.displayID == 1 && $0.decodedSequence == next.sequence } }
+        XCTAssertTrue(peer.sendVideo(next))
+        model.directTapClick(displayID: 1, at: CGPoint(x: 0.25, y: 0.75))
+        try await waitUntil { !peer.actions.isEmpty }
+        XCTAssertEqual(peer.actions, ["primaryClick"])
+        XCTAssertEqual(peer.received.filter { $0.kind == "frameReceipt" }.count, 1, "Duplicate frames never advance pacing.")
+        model.disconnect()
+        XCTAssertFalse(model.pointer.supportsAtomicClicks)
+    }
+
+
     func testLargeKeyboardEditAndFollowingShortcutReachAuthenticatedMacInOrder() async throws {
         let session = try await controllableSession()
         defer { session.close() }
@@ -570,7 +617,12 @@ final class DeskClientModelTests: XCTestCase {
         model.updateGesture(token: token, displayID: 1, mode: .interact,
                             start: start, point: start, translation: .zero)
         try await waitUntil { mac.buttonHeld }
-        for step in 1...24 {
+        // Anchor a fresh coalescing window right after the async loopback wait so subsequent
+        // moves at (0.9, 0.9) are guaranteed to be held back even at the 120 Hz interval.
+        model.updateGesture(token: token, displayID: 1, mode: .interact, start: start,
+                            point: CGPoint(x: 0.5, y: 0.5),
+                            translation: CGSize(width: 20, height: 0))
+        for step in 2...24 {
             model.updateGesture(token: token, displayID: 1, mode: .interact, start: start,
                                 point: CGPoint(x: 0.9, y: 0.9),
                                 translation: CGSize(width: Double(step) * 20, height: 0))
@@ -1501,6 +1553,8 @@ final class DeskClientModelTests: XCTestCase {
         session.model.forgetRememberedMac()
         XCTAssertNotNil(session.model.rememberedMac, "A key still on the device is still remembered.")
         XCTAssertNotNil(session.preferences.stored)
+        XCTAssertNotNil(session.model.workspaceRoute)
+        XCTAssertTrue(session.model.canReconnectNow)
         let message = try XCTUnwrap(session.model.connectionMessage)
         XCTAssertTrue(message.contains("\(errSecInteractionNotAllowed)"), "The message has to be actionable.")
     }
@@ -1539,6 +1593,362 @@ final class DeskClientModelTests: XCTestCase {
         model.connectRemembered()
         XCTAssertFalse(model.isConnecting)
         XCTAssertFalse(model.isLinked)
+    }
+
+    func testCombinedCapabilitiesDropOnWindowDemandDoesNotLeakFlags() async throws {
+        let log = ChannelLog()
+        let session = try await Loopback.discoveredSession(
+            makeConnection: Loopback.recordingFactory(log, maximumPendingBytes: Loopback.constrainedQueueBytes)
+        )
+        defer { session.close() }
+        let model = session.model, mac = session.mac
+        try await waitUntil { mac.received.contains { $0.kind == "capabilities" } }
+        let channel = try XCTUnwrap(log.channels.last)
+        let demandBytes = try FrameCodec.encode(DeskMessage(kind: "displayDemand", fullSizeDisplayIDs: [])).count
+        try Loopback.fillSendQueue(channel, leaving: demandBytes - 1)
+
+        model.receive(DeskMessage(
+            kind: "capabilities", videoCodec: DeskMessage.supportedVideoCodec,
+            keyboardAcknowledgements: true, keyboardFocus: true, extendedKeyboardKeys: true,
+            frameFeedback: true, atomicClicks: true, windowPacing: true, stopAcknowledgements: true,
+            clipboardSync: true, systemShortcutKeys: true
+        ))
+
+        XCTAssertFalse(model.isLinked)
+        XCTAssertFalse(model.pointer.supportsAtomicClicks)
+        XCTAssertFalse(model.supportsExtendedKeyboardKeys)
+        XCTAssertFalse(model.keyboard.supportsExtendedKeys)
+        XCTAssertFalse(model.keyboard.isSupported)
+        XCTAssertFalse(model.supportsClipboardSync)
+        XCTAssertFalse(model.supportsSystemShortcutKeys)
+        XCTAssertFalse(model.keyboard.supportsSystemShortcutKeys)
+    }
+
+    func testPerWindowKeyboardPresenterAndRepeatedHardwareSelectionKeepsTargetIdentity() async throws {
+        let session = try await controllableSession()
+        defer { session.close() }
+        let model = session.model
+        model.hardwareKeyboardIsConnected = { true }
+        let firstWindow = UUID(), secondWindow = UUID()
+        model.updateKeyboardPresenter(.display(1), isActive: true, windowID: firstWindow)
+        model.updateKeyboardPresenter(.display(1), isActive: true, windowID: secondWindow)
+
+        model.selectHardwareKeyboard(displayID: 1)
+        let target = try XCTUnwrap(model.keyboardPresentationTarget)
+        let initialFocusRequest = model.hardwareKeyboardFocusRequest
+        XCTAssertTrue(target.usesHardwareKeyboard)
+        XCTAssertEqual(initialFocusRequest, target.id)
+
+        model.selectHardwareKeyboard(displayID: 1)
+        XCTAssertEqual(model.keyboardPresentationTarget, target)
+        XCTAssertNotEqual(model.hardwareKeyboardFocusRequest, initialFocusRequest)
+
+        model.updateKeyboardPresenter(.display(1), isActive: false, windowID: secondWindow)
+        XCTAssertEqual(model.keyboardPresentationTarget, target)
+        XCTAssertTrue(model.ownsKeyboard(target))
+
+        model.updateKeyboardPresenter(.display(1), isActive: false, windowID: firstWindow)
+        XCTAssertNil(model.keyboardPresentationTarget)
+    }
+
+    func testIdleBackgroundPreservesConnectionFailureAndClearsPairingCode() async throws {
+        let session = try await Loopback.discoveredSession()
+        defer { session.close() }
+        let model = session.model
+        session.mac.dropConnection()
+        try await waitUntil { !model.isLinked }
+        let expectedMessage = try XCTUnwrap(model.connectionMessage)
+        let expectedFailure = try XCTUnwrap(model.lastConnectionFailure)
+        model.pairingCode = "ABCD"
+
+        model.updateScene(session.scene, phase: .background)
+        try await Loopback.pause(1.3)
+
+        XCTAssertEqual(model.pairingCode, "")
+        XCTAssertEqual(model.connectionMessage, expectedMessage)
+        XCTAssertEqual(model.lastConnectionFailure, expectedFailure)
+    }
+
+    func testDisconnectClearsKeyboardNoticeAndInactiveDropUsesPlainReason() async throws {
+        let legacy = try await controllableSession(keyboardAcknowledgements: false)
+        defer { legacy.close() }
+        XCTAssertFalse(legacy.model.sendText("hi", displayID: 1))
+        XCTAssertNotNil(legacy.model.keyboardNotice)
+        legacy.model.disconnect()
+        XCTAssertNil(legacy.model.keyboardNotice)
+
+        let direct = try await directSession()
+        defer { direct.close() }
+        direct.model.updateScene(direct.scene, phase: .inactive)
+        direct.mac.dropConnection()
+        try await waitUntil { !direct.model.isLinked }
+        let raw = try XCTUnwrap(direct.model.lastConnectionFailure)
+        XCTAssertEqual(direct.model.connectionMessage, SessionCopy.plainReason(raw))
+    }
+
+    func testClipboardSyncCorrelatesRequestsAndEnforcesBoundsAndControlGates() async throws {
+        var written: [String] = []
+        var observed: [String] = []
+        let session = try await controllableSession(writeClipboard: { written.append($0) })
+        defer { session.close() }
+        let model = session.model, mac = session.mac
+        model.onClipboardReceived = { observed.append($0) }
+
+        XCTAssertTrue(mac.received.contains {
+            $0.kind == "capabilities" && $0.clipboardSync == true && $0.systemShortcutKeys == true
+        })
+        XCTAssertFalse(model.supportsClipboardSync)
+
+        // Ignored before capability negotiation.
+        model.sendClipboardToMac("before capability")
+        model.requestClipboardFromMac()
+        model.receive(DeskMessage(kind: "clipboard", clipboardText: "unsolicited"))
+        XCTAssertTrue(written.isEmpty)
+        XCTAssertTrue(observed.isEmpty)
+        XCTAssertNil(model.clipboardNotice)
+
+        model.receive(DeskMessage(kind: "capabilities", videoCodec: DeskMessage.supportedVideoCodec,
+                                  clipboardSync: true))
+        XCTAssertTrue(model.supportsClipboardSync)
+
+        // Unrequested responses are ignored.
+        model.receive(DeskMessage(kind: "clipboard", clipboardText: "unrequested-nil"))
+        model.receive(DeskMessage(kind: "clipboard", clipboardText: "unrequested-id",
+                                  clipboardRequestID: UUID().uuidString))
+        XCTAssertTrue(written.isEmpty)
+        XCTAssertNil(model.clipboardNotice)
+
+        // Request and verify wrong/missing IDs do not satisfy or consume the pending ID.
+        model.requestClipboardFromMac()
+        try await waitUntil { mac.received.contains { $0.kind == "requestClipboard" } }
+        let firstID = try XCTUnwrap(mac.received.last(where: { $0.kind == "requestClipboard" })?.clipboardRequestID)
+        XCTAssertNotNil(UUID(uuidString: firstID))
+
+        model.receive(DeskMessage(kind: "clipboard", clipboardText: "wrong-id",
+                                  clipboardRequestID: UUID().uuidString))
+        model.receive(DeskMessage(kind: "clipboard", clipboardText: "missing-id"))
+        XCTAssertTrue(written.isEmpty)
+        XCTAssertNil(model.clipboardNotice)
+
+        // Matching ID writes once and replays are ignored.
+        model.receive(DeskMessage(kind: "clipboard", clipboardText: "hello from mac",
+                                  clipboardRequestID: firstID))
+        XCTAssertEqual(written, ["hello from mac"])
+        XCTAssertEqual(observed, ["hello from mac"])
+        XCTAssertEqual(model.clipboardNotice, "Copied from Mac.")
+
+        model.receive(DeskMessage(kind: "clipboard", clipboardText: "replayed",
+                                  clipboardRequestID: firstID))
+        XCTAssertEqual(written, ["hello from mac"])
+        XCTAssertEqual(observed, ["hello from mac"])
+
+        // Matching ID with empty text shows notice without writing.
+        model.requestClipboardFromMac()
+        try await waitUntil { mac.received.filter({ $0.kind == "requestClipboard" }).count == 2 }
+        let secondID = try XCTUnwrap(mac.received.last(where: { $0.kind == "requestClipboard" })?.clipboardRequestID)
+        model.receive(DeskMessage(kind: "clipboard", clipboardText: "", clipboardRequestID: secondID))
+        XCTAssertEqual(written, ["hello from mac"])
+        XCTAssertEqual(observed, ["hello from mac"])
+        XCTAssertEqual(model.clipboardNotice, "Mac clipboard is empty.")
+
+        // A later copy the Mac refuses replaces the older result instead of leaving it on screen.
+        model.requestClipboardFromMac()
+        XCTAssertNil(model.clipboardNotice)
+        try await waitUntil { mac.received.filter({ $0.kind == "requestClipboard" }).count == 3 }
+        model.receive(DeskMessage(kind: "status", status: DeskMessage.clipboardTooLargeStatus, controlEnabled: true))
+        XCTAssertEqual(model.clipboardNotice, "Mac clipboard text is too large (max 64 KB).")
+
+        // Outgoing empty and oversized (>64 KB UTF-8) text are rejected locally.
+        model.sendClipboardToMac("")
+        XCTAssertEqual(model.clipboardNotice, "Vision Pro clipboard is empty.")
+
+        model.sendClipboardToMac(String(repeating: "a", count: DeskMessage.maximumClipboardBytes + 1))
+        XCTAssertEqual(model.clipboardNotice, "Clipboard text is too large (max 64 KB).")
+
+        model.sendClipboardToMac(String(repeating: "😀", count: DeskMessage.maximumClipboardBytes / 4 + 1))
+        XCTAssertEqual(model.clipboardNotice, "Clipboard text is too large (max 64 KB).")
+
+        // Valid outgoing clipboard is transmitted.
+        model.sendClipboardToMac("hello from vision")
+        XCTAssertEqual(model.clipboardNotice, "Sent clipboard to Mac.")
+        try await waitUntil { mac.received.contains { $0.kind == "clipboard" && $0.clipboardText == "hello from vision" } }
+        XCTAssertEqual(mac.received.filter { $0.kind == "clipboard" }.count, 1)
+
+        // Blocked in test mode and when control is revoked.
+        model.receive(DeskMessage(kind: "status", controlEnabled: true, testMode: true))
+        XCTAssertTrue(model.isTestingInput)
+        XCTAssertTrue(model.canControl)
+        model.sendClipboardToMac("blocked in test mode")
+        model.requestClipboardFromMac()
+
+        model.receive(DeskMessage(kind: "status", controlEnabled: false, testMode: false))
+        XCTAssertFalse(model.isTestingInput)
+        XCTAssertFalse(model.canControl)
+        model.sendClipboardToMac("blocked without control")
+        model.requestClipboardFromMac()
+        try await settle()
+        XCTAssertEqual(mac.received.filter { $0.kind == "clipboard" }.count, 1)
+        XCTAssertEqual(mac.received.filter { $0.kind == "requestClipboard" }.count, 3)
+
+        model.disconnect()
+        XCTAssertFalse(model.supportsClipboardSync)
+        XCTAssertNil(model.clipboardNotice)
+    }
+
+    /// ⌘W or ⌘Tab moves the Mac's focus, so overtaking queued text would type it into another app.
+    func testSystemShortcutWaitsForTextStillBeingTyped() async throws {
+        let session = try await controllableSession()
+        defer { session.close() }
+        let model = session.model, mac = session.mac
+        model.receive(DeskMessage(kind: "capabilities", videoCodec: DeskMessage.supportedVideoCodec,
+                                  systemShortcutKeys: true))
+        let text = String(repeating: "Finish this sentence first. ", count: 200)
+        XCTAssertTrue(model.sendText(text, displayID: 1))
+        model.sendSystemShortcut("cmd+w", displayID: 1)
+        try await waitUntil { mac.received.contains { $0.action == "key" && $0.text == "cmd+w" } }
+        let typed = mac.received.filter { $0.action == "text" || $0.action == "key" }
+        XCTAssertEqual(typed.last?.text, "cmd+w")
+        XCTAssertEqual(typed.dropLast().compactMap(\.text).joined(), text)
+    }
+
+    func testSystemShortcutKeysRequireNegotiationInClientModelAndKeyboardDelivery() async throws {
+        let delivery = KeyboardDelivery()
+        var sentKeys: [String] = []
+        var failures: [String] = []
+        delivery.enable()
+        delivery.enableExtendedKeys()
+        delivery.canControl = { _ in true }
+        delivery.send = { message in
+            if let text = message.text { sentKeys.append(text) }
+            return true
+        }
+        delivery.onFailure = { failures.append($0) }
+        XCTAssertFalse(delivery.supportsSystemShortcutKeys)
+        XCTAssertFalse(delivery.enqueueKey("cmd+tab", displayID: 1))
+        XCTAssertTrue(sentKeys.isEmpty)
+        XCTAssertFalse(failures.isEmpty)
+
+        delivery.enableSystemShortcutKeys()
+        XCTAssertTrue(delivery.supportsSystemShortcutKeys)
+        XCTAssertTrue(delivery.enqueueKey("cmd+tab", displayID: 1))
+        XCTAssertEqual(sentKeys, ["cmd+tab"])
+
+        delivery.cancel(endSession: true)
+        XCTAssertFalse(delivery.supportsSystemShortcutKeys)
+        delivery.enable()
+        XCTAssertFalse(delivery.enqueueKey("ctrl+up", displayID: 1))
+        XCTAssertEqual(sentKeys, ["cmd+tab"])
+        delivery.cancel(endSession: true)
+
+        let session = try await controllableSession()
+        defer { session.close() }
+        let model = session.model, mac = session.mac
+        XCTAssertFalse(model.supportsSystemShortcutKeys)
+        XCTAssertFalse(model.keyboard.supportsSystemShortcutKeys)
+
+        model.sendSystemShortcut("cmd+tab", displayID: 1)
+
+        model.receive(DeskMessage(kind: "capabilities", videoCodec: DeskMessage.supportedVideoCodec,
+                                  systemShortcutKeys: true))
+        XCTAssertTrue(model.supportsSystemShortcutKeys)
+        XCTAssertTrue(model.keyboard.supportsSystemShortcutKeys)
+
+        // Non-system keys and unknown displays are rejected.
+        model.sendSystemShortcut("cmd+space", displayID: 1)
+        model.sendSystemShortcut("cmd+q", displayID: 1)
+        model.sendSystemShortcut("cmd+tab", displayID: 99)
+
+        model.sendSystemShortcut("cmd+tab", displayID: 1)
+        try await waitUntil { mac.received.contains { $0.kind == "input" && $0.action == "key" && $0.text == "cmd+tab" } }
+        XCTAssertEqual(mac.received.filter { $0.action == "key" }.compactMap(\.text), ["cmd+tab"])
+
+        model.receive(DeskMessage(kind: "status", controlEnabled: true, testMode: true))
+        model.sendSystemShortcut("ctrl+up", displayID: 1)
+        model.receive(DeskMessage(kind: "status", controlEnabled: false, testMode: false))
+        model.sendSystemShortcut("cmd+w", displayID: 1)
+        try await settle()
+        XCTAssertEqual(mac.received.filter { $0.action == "key" }.compactMap(\.text), ["cmd+tab"])
+
+        model.disconnect()
+        XCTAssertFalse(model.supportsSystemShortcutKeys)
+        XCTAssertFalse(model.keyboard.supportsSystemShortcutKeys)
+    }
+
+    func testRequestKeyframeSendsOnlyWhileLinked() async throws {
+        let disconnected = DeskClientModel(keys: Self.store(MemoryKeychain()),
+                                           preferences: MemoryRememberedMacStore())
+        disconnected.requestKeyframe(displayID: 1)
+        XCTAssertFalse(disconnected.isLinked)
+
+        let session = try await Loopback.discoveredSession()
+        defer { session.close() }
+        session.model.requestKeyframe(displayID: 0)
+        session.model.requestKeyframe(displayID: 1)
+        try await waitUntil { session.mac.received.contains { $0.kind == "keyframe" && $0.displayID == 1 } }
+        XCTAssertEqual(session.mac.received.filter { $0.kind == "keyframe" }.compactMap(\.displayID), [1])
+
+        session.model.disconnect()
+        session.model.requestKeyframe(displayID: 2)
+        try await settle()
+        XCTAssertEqual(session.mac.received.filter { $0.kind == "keyframe" }.compactMap(\.displayID), [1])
+    }
+
+    func testAutoConnectSavedMacDefaultsToFalsePersistsAndActsOnce() async throws {
+        let first = try await directSession()
+        let address = first.address, key = first.mac.key
+        let keychain = first.keychain, preferences = first.preferences
+        let port = Self.port(of: address)
+        first.close()
+        try await settle()
+
+        let suite = try Loopback.throwawayDefaults()
+        defer { suite.defaults.removePersistentDomain(forName: suite.name) }
+
+        let standardBefore = UserDefaults.standard.object(forKey: DeskClientModel.autoConnectSavedMacKey) as? Bool
+        let disabled = DeskClientModel(keys: Self.store(keychain), preferences: preferences)
+        let disabledScene = UUID()
+        XCTAssertFalse(disabled.autoConnectSavedMac)
+        disabled.updateScene(disabledScene, phase: .active)
+        disabled.connectAutomaticallyIfEnabled()
+        XCTAssertFalse(disabled.isConnecting)
+        XCTAssertFalse(disabled.isLinked)
+        disabled.autoConnectSavedMac = true
+        XCTAssertEqual(UserDefaults.standard.object(forKey: DeskClientModel.autoConnectSavedMacKey) as? Bool, standardBefore)
+        disabled.connectAutomaticallyIfEnabled()
+        XCTAssertFalse(disabled.isConnecting)
+        XCTAssertFalse(disabled.isLinked)
+        disabled.updateScene(disabledScene, phase: nil)
+
+        let configured = DeskClientModel(keys: Self.store(keychain), preferences: preferences,
+                                         autoConnectDefaults: suite.defaults)
+        XCTAssertFalse(configured.autoConnectSavedMac)
+        configured.autoConnectSavedMac = true
+        XCTAssertTrue(suite.defaults.bool(forKey: DeskClientModel.autoConnectSavedMacKey))
+
+        let mac = MockMac(key: key)
+        let relaunched = DeskClientModel(keys: Self.store(keychain), preferences: preferences,
+                                         autoConnectDefaults: suite.defaults)
+        let scene = UUID()
+        defer { relaunched.updateScene(scene, phase: nil); mac.stop() }
+        XCTAssertTrue(relaunched.autoConnectSavedMac)
+        try mac.start(allowReconnect: true, port: port)
+        try await waitUntil { mac.endpoint != nil }
+
+        // The window's task can run before its scene is active; that must not spend the attempt.
+        relaunched.connectAutomaticallyIfEnabled()
+        XCTAssertFalse(relaunched.isConnecting)
+        relaunched.updateScene(scene, phase: .active)
+
+        relaunched.connectAutomaticallyIfEnabled()
+        try await waitUntil(timeout: 15) { relaunched.isLinked && mac.isConnected }
+        XCTAssertEqual(mac.sessionCount, 1)
+
+        relaunched.disconnect()
+        try await waitUntil { !relaunched.isLinked && !relaunched.isConnecting && !relaunched.isReconnecting }
+        relaunched.connectAutomaticallyIfEnabled()
+        XCTAssertFalse(relaunched.isConnecting)
+        XCTAssertFalse(relaunched.isLinked)
+        XCTAssertEqual(mac.sessionCount, 1)
     }
 
     /// A store wired to memory. No test may read or write the real keychain, so both
@@ -1598,11 +2008,13 @@ final class DeskClientModelTests: XCTestCase {
     /// Brings the client to the state the app is in while a Mac is paired and control is
     /// granted: an active window, a completed handshake, one published display, an actual
     /// status grant and, unless `sendFrame` is false, one decoded JPEG.
-    private func controllableSession(sendFrame: Bool = true, keyboardAcknowledgements: Bool = true) async throws -> Session {
+    private func controllableSession(sendFrame: Bool = true, keyboardAcknowledgements: Bool = true,
+                                     writeClipboard: @escaping @MainActor (String) -> Void = { _ in }) async throws -> Session {
         let frame = try XCTUnwrap(DeskFixtures.jpeg(), "The platform could not encode a JPEG fixture.")
         // In-memory stores: a Stop pressed here is recorded, and must not reach real preferences.
         let session = Session(model: DeskClientModel(keys: Self.store(MemoryKeychain()),
-                                                     preferences: MemoryRememberedMacStore()),
+                                                     preferences: MemoryRememberedMacStore(),
+                                                     writeClipboard: writeClipboard),
                               mac: MockMac(), scene: UUID(), frame: frame)
         let model = session.model, mac = session.mac
         mac.keyboardAcknowledgements = keyboardAcknowledgements

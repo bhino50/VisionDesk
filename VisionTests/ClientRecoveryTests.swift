@@ -11,6 +11,46 @@ import XCTest
 /// send the channel refuses in the middle of a display update.
 @MainActor
 final class ClientRecoveryTests: XCTestCase {
+    func testDeliberateNearbyPairingGetsFreshAutomaticRecoveryBudget() async throws {
+        let mac = MockMac()
+        mac.keepsPairing = true
+        let policy = LinkMonitor.Policy(quietAfter: 0.2, recoverAfter: 0.6, maximumAutomaticRecoveries: 1)
+        let model = DeskClientModel(keys: Loopback.store(MemoryKeychain()), preferences: MemoryRememberedMacStore(),
+                                    linkPolicy: policy, retryDelays: [1])
+        let scene = UUID()
+        defer { model.updateScene(scene, phase: nil); mac.stop() }
+        model.updateScene(scene, phase: .active)
+        try mac.start(allowReconnect: true)
+        try await Loopback.waitUntil { mac.endpoint != nil }
+        let endpoint = try XCTUnwrap(mac.endpoint)
+        model.connect(to: endpoint, key: mac.key, name: "Test Mac")
+        try await Loopback.waitUntil { model.isReconnecting && !model.isConnecting }
+        XCTAssertFalse(model.willRecoverAutomatically)
+        model.connect(to: endpoint, key: mac.key, name: "Test Mac")
+        XCTAssertEqual(model.reconnectAttempt, 0)
+        XCTAssertFalse(model.isReconnecting)
+        try await Loopback.waitUntil { model.isLinked && model.canReconnectNow }
+        XCTAssertTrue(model.willRecoverAutomatically)
+    }
+
+    func testSilenceBlocksFurtherInputAndReleasesDragEvenWithARecentFrame() async throws {
+        let session = try await Loopback.discoveredSession(linkPolicy: Loopback.reportOnlyPolicy)
+        defer { session.close() }
+        let model = session.model
+        try await session.grantControl()
+        let point = CGPoint(x: 0.3, y: 0.3)
+        model.updateGesture(token: UUID(), displayID: 1, mode: .direct,
+                            start: point, point: point, translation: .zero)
+        try await Loopback.waitUntil { session.mac.buttonHeld }
+        try await Loopback.waitUntil { !model.isMacResponsive && !session.mac.buttonHeld }
+        XCTAssertTrue(model.display(id: 1)?.isFresh() == true)
+        XCTAssertFalse(model.canControl(displayID: 1))
+        XCTAssertFalse(model.canResumeControl)
+        XCTAssertFalse(model.sendText("unavailable", displayID: 1))
+        XCTAssertTrue(session.mac.sendFrame(session.frame))
+        try await Loopback.waitUntil { model.canControl(displayID: 1) }
+    }
+
     // MARK: A Mac that stops answering
 
     /// The Mac goes silent — no picture, no status — while the connection stays open, which is
@@ -128,6 +168,35 @@ final class ClientRecoveryTests: XCTestCase {
         XCTAssertFalse(mac.received.contains { $0.kind == "stop" })
         try await Loopback.pause(0.3)
         XCTAssertEqual(mac.sessionCount, 2, "A second request during the attempt dialled nothing.")
+    }
+
+    func testCancellingLiveReconnectDoesNotLeaveADelayedDial() async throws {
+        let session = try await Loopback.directSession()
+        defer { session.close() }
+        let model = session.model, mac = session.mac
+        model.reconnectNow()
+        XCTAssertTrue(model.isConnecting)
+        XCTAssertFalse(model.canReconnectNow)
+        model.disconnect()
+        try await Loopback.waitUntil { !mac.isConnected }
+        try await Loopback.pause(0.35)
+        XCTAssertEqual(mac.sessionCount, 1)
+        XCTAssertFalse(model.isConnecting)
+        XCTAssertFalse(model.isReconnecting)
+        XCTAssertFalse(model.isLinked)
+    }
+
+    func testLiveReplacementLosingFocusWaitsForForegroundBeforeDialing() async throws {
+        let session = try await Loopback.directSession()
+        defer { session.close() }
+        let model = session.model, mac = session.mac
+        model.reconnectNow()
+        model.updateScene(session.scene, phase: .inactive)
+        try await Loopback.waitUntil { !model.isConnecting && !mac.isConnected }
+        XCTAssertEqual(mac.sessionCount, 1)
+        XCTAssertFalse(model.isReconnecting)
+        model.updateScene(session.scene, phase: .active)
+        try await Loopback.waitUntil { model.isLinked && mac.sessionCount == 2 }
     }
 
     // MARK: A first attempt that never authenticates

@@ -2,13 +2,17 @@ import CoreGraphics
 
 /// Screen coordinates are relative to the visible image, never the letterbox.
 enum DisplayGeometry {
-    /// Preview cards use the source's shape too, so portrait targets are not letterboxed
-    /// into a landscape hit area before the wearer opens their window.
+    /// The image always fits at its original aspect. The tile behind it is
+    /// uniform in the grid and bounded in the single-column overview.
     static func previewAspectRatio(image: CGSize) -> CGFloat {
         guard image.width.isFinite, image.height.isFinite,
               image.width > 0, image.height > 0 else { return 16 / 10 }
         let ratio = image.width / image.height
         return ratio.isFinite && ratio > 0 ? ratio : 16 / 10
+    }
+
+    static func tileAspectRatio(image: CGSize, large: Bool) -> CGFloat {
+        large ? min(2.4, max(1.25, previewAspectRatio(image: image))) : 16.0 / 9
     }
 
     struct WindowSizing: Equatable {
@@ -38,6 +42,8 @@ enum DisplayGeometry {
               image.width > 0, image.height > 0 else { return nil }
         let scale = min(container.width / image.width, container.height / image.height)
         let size = CGSize(width: image.width * scale, height: image.height * scale)
+        guard size.width.isFinite, size.height.isFinite,
+              size.width > 0, size.height > 0 else { return nil }
         return CGRect(
             x: (container.width - size.width) / 2,
             y: (container.height - size.height) / 2,

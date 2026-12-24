@@ -70,10 +70,17 @@ final class StopReplayTests: XCTestCase {
         assertOpensWithTheRepeatedStop(mac, session: 2)
         XCTAssertTrue(mac.pausedByHeadset)
         XCTAssertFalse(mac.controlEnabled)
-        try await Loopback.pause(0.3)
+        // The mock sends only the Stop answer. Its accelerated silence threshold
+        // can elapse by the third heartbeat, before Resume is requested. Exercise
+        // both sides of the live-link gate instead of racing that deadline.
+        try await Loopback.waitUntil { !model.isMacResponsive }
         XCTAssertFalse(model.isMacControlEnabled)
-
-        try await Loopback.waitUntil { model.canResumeControl }
+        XCTAssertFalse(model.canResumeControl)
+        model.resumeControl()
+        XCTAssertTrue(mac.publish(displays: [DeskFixtures.display]))
+        XCTAssertTrue(mac.sendFrame(session.frame))
+        try await Loopback.waitUntil { model.display(id: 1)?.isFresh() == true && model.canResumeControl }
+        XCTAssertFalse(mac.received(inSession: 2).contains { $0.kind == "requestControl" })
         model.resumeControl()
         try await Loopback.waitUntil { model.isMacControlEnabled && mac.controlEnabled }
 
@@ -289,6 +296,68 @@ final class StopReplayTests: XCTestCase {
         try await Loopback.waitUntil(timeout: 15) { first.sessionCount == 2 && model.isLinked }
         try await Loopback.waitUntil { first.received(inSession: 2).contains { $0.kind == "stop" } }
         assertOpensWithTheRepeatedStop(first, session: 2)
+    }
+
+    func testCorrelatedStopIgnoresUncorrelatedAndWrongIDStatusesUntilMatchingAck() async throws {
+        let preferences = MemoryRememberedMacStore()
+        let model = Loopback.model(preferences: preferences, linkPolicy: Loopback.reportOnlyPolicy)
+        let mac = MockMac(), scene = UUID()
+        defer { model.updateScene(scene, phase: nil); mac.stop() }
+        model.updateScene(scene, phase: .active)
+        try mac.start(allowReconnect: true)
+        try await Loopback.waitUntil { mac.endpoint != nil }
+        model.directAddress = try Loopback.address(for: mac)
+        model.pairingCode = mac.key.displayValue
+        model.remembersThisMac = false
+        model.connectDirectly()
+        try await Loopback.waitUntil(timeout: 15) { model.isLinked && mac.isConnected }
+        try await Loopback.waitUntil {
+            mac.received.contains { $0.kind == "capabilities" && $0.stopAcknowledgements == true }
+        }
+        XCTAssertTrue(mac.send(DeskMessage(
+            kind: "capabilities", videoCodec: DeskMessage.supportedVideoCodec, stopAcknowledgements: true
+        )))
+        XCTAssertTrue(mac.send(DeskMessage(
+            kind: "status", status: "Mac control enabled", controlEnabled: true, testMode: false
+        )))
+        try await Loopback.waitUntil { model.isMacControlEnabled }
+        let route = try XCTUnwrap(model.workspaceRoute)
+
+        model.stopControl()
+        try await Loopback.waitUntil { mac.received.contains { $0.kind == "stop" } }
+        let stop = try XCTUnwrap(mac.received.first { $0.kind == "stop" })
+        let stopID = try XCTUnwrap(stop.stopRequestID)
+        XCTAssertNotNil(UUID(uuidString: stopID))
+
+        XCTAssertTrue(mac.send(DeskMessage(kind: "status", status: "Earlier revoke", controlEnabled: false)))
+        try await Loopback.waitUntil { model.statusText == "Earlier revoke" }
+        XCTAssertTrue(model.isStopPending)
+
+        XCTAssertTrue(mac.send(DeskMessage(
+            kind: "status", status: "Wrong stop ack", controlEnabled: false, stopRequestID: UUID().uuidString
+        )))
+        try await Loopback.waitUntil { model.statusText == "Wrong stop ack" }
+        XCTAssertTrue(model.isStopPending)
+
+        XCTAssertTrue(mac.send(DeskMessage(
+            kind: "status", status: "Stale grant", controlEnabled: true, testMode: false
+        )))
+        try await Loopback.waitUntil { model.statusText == "Stale grant" }
+        XCTAssertFalse(model.isMacControlEnabled)
+        XCTAssertTrue(model.isStopPending)
+        XCTAssertTrue(preferences.loadStoppedRoutes().contains(route))
+
+        XCTAssertTrue(mac.send(DeskMessage(
+            kind: "status", status: "Stopped", controlEnabled: false, stopRequestID: stopID
+        )))
+        try await Loopback.waitUntil { !model.isStopPending }
+        XCTAssertTrue(model.canResumeControl)
+
+        XCTAssertTrue(mac.send(DeskMessage(
+            kind: "status", status: "Granted again", controlEnabled: true, testMode: false
+        )))
+        try await Loopback.waitUntil { model.isMacControlEnabled }
+        XCTAssertTrue(preferences.loadStoppedRoutes().isEmpty)
     }
 
     // MARK: Helpers

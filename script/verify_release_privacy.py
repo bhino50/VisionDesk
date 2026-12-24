@@ -31,6 +31,7 @@ SOURCE_DOCUMENTS = (
     ".github/workflows/ci.yml",
     "docs/TESTFLIGHT.md",
     "docs/INSTALL.md",
+    "docs/CONTROLS.md",
     "docs/VISUAL_GUIDE.md",
     "docs/images/README.md",
     "docs/images/visiondesk-hero.png",

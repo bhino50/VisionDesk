@@ -9,7 +9,7 @@
 // Control names quoted in the guidance are the companion's current titles:
 // Start Sharing, Stop Sharing, Show Pairing Key, Allow Screen
 // Recording, Allow Accessibility, Enable Test Input, Enable Mac Control, and
-// the Sharing & Pairing section. Renaming one of those means updating it here.
+// the Settings & Troubleshooting section. Renaming one of those means updating it here.
 
 public enum SetupStatus: String, Sendable {
     /// Observed working right now.
@@ -80,7 +80,9 @@ public struct SetupCheck: Sendable, Equatable, Identifiable {
 
 /// Observed facts taken from the companion's published state.
 public struct SetupSnapshot: Sendable, Equatable {
+    /// Screens selected for sharing, which may be a subset of the available inventory.
     public var displayCount: Int
+    public var availableDisplayCount: Int?
     public var screenRecordingAllowed: Bool
     public var accessibilityAllowed: Bool
     public var preparing: Bool
@@ -98,6 +100,7 @@ public struct SetupSnapshot: Sendable, Equatable {
     public var nearbyPairing: Bool
 
     public init(displayCount: Int = 0,
+                availableDisplayCount: Int? = nil,
                 screenRecordingAllowed: Bool = false,
                 accessibilityAllowed: Bool = false,
                 preparing: Bool = false,
@@ -109,6 +112,7 @@ public struct SetupSnapshot: Sendable, Equatable {
                 rememberedPairing: Bool = false,
                 nearbyPairing: Bool = false) {
         self.displayCount = displayCount
+        self.availableDisplayCount = availableDisplayCount
         self.screenRecordingAllowed = screenRecordingAllowed
         self.accessibilityAllowed = accessibilityAllowed
         self.preparing = preparing
@@ -123,8 +127,8 @@ public struct SetupSnapshot: Sendable, Equatable {
 }
 
 public struct SetupReadiness: Sendable, Equatable {
-    public static let recommendedDisplayCount = 4
-    public static let maximumSharedDisplayCount = 4
+    public static let recommendedDisplayCount = DeskMessage.maximumSharedDisplays
+    public static let maximumSharedDisplayCount = DeskMessage.maximumSharedDisplays
     public static let startingMessage = "Capture is starting. Give it a moment."
 
     public let displays: SetupCheck
@@ -153,7 +157,7 @@ public struct SetupReadiness: Sendable, Equatable {
         testInput = Self.testInputCheck(snapshot, live: live)
         accessibility = Self.accessibilityCheck(snapshot)
         macControl = Self.macControlCheck(snapshot, live: live)
-        displayGoalNote = Self.goalNote(snapshot.displayCount)
+        displayGoalNote = Self.goalNote(snapshot)
     }
 
     /// Dependency order: everything needed to see the Mac, then input.
@@ -211,28 +215,40 @@ public struct SetupReadiness: Sendable, Equatable {
         count == 1 ? singular : many
     }
 
-    private static func goalNote(_ count: Int) -> String? {
+    private static func goalNote(_ snapshot: SetupSnapshot) -> String? {
+        let count = snapshot.displayCount
         guard count >= 1, count < recommendedDisplayCount else { return nil }
-        return "Working with \(count) \(plural(count, "display", "displays")). One display is enough to work, and you can share up to \(recommendedDisplayCount). "
-            + "For more screens, connect a monitor or use Extra desktops when available, then choose screens under Displays."
+        let action = (snapshot.availableDisplayCount ?? count) > count
+            ? "Choose additional screens under Displays."
+            : "For more screens, connect a monitor or use Extra desktops when available."
+        let when = snapshot.sharing || snapshot.preparing ? " Stop sharing before changing screens." : ""
+        return "\(count) \(plural(count, "screen", "screens")) selected. One display is enough to work. You can share up to \(maximumSharedDisplayCount). \(action)\(when)"
     }
 
     private static func displayCheck(_ snapshot: SetupSnapshot) -> SetupCheck {
-        let title = "Displays connected"
+        let title = "Display selection"
         let count = snapshot.displayCount
         if count <= 0 {
+            if let available = snapshot.availableDisplayCount, available > 0 {
+                return SetupCheck(id: .displays, track: .viewing, title: title, status: .actionNeeded,
+                                  detail: "\(available) \(plural(available, "screen is", "screens are")) available. None selected.",
+                                  nextStep: "Reconnect your selected screens or choose a screen under Displays.")
+            }
             return SetupCheck(id: .displays, track: .viewing, title: title, status: .actionNeeded,
                               detail: "macOS reports no usable display.",
                               nextStep: "Connect or wake a display. This panel rechecks on its own while sharing is stopped.")
         }
         if count > maximumSharedDisplayCount {
             return SetupCheck(id: .displays, track: .viewing, title: title, status: .actionNeeded,
-                              detail: "\(count) displays connected. Sharing supports up to \(maximumSharedDisplayCount).",
-                              nextStep: "Choose no more than \(maximumSharedDisplayCount) screens under Displays before starting to share. Other monitors can stay connected.")
+                              detail: "\(count) screens selected. Sharing supports up to \(maximumSharedDisplayCount).",
+                              nextStep: "Choose up to \(maximumSharedDisplayCount) screens under Displays. Other monitors can stay connected.")
         }
-        let detail = count == recommendedDisplayCount
-            ? "All \(recommendedDisplayCount) displays connected."
-            : "\(count) of \(recommendedDisplayCount) displays connected. One display is enough to work."
+        let detail: String
+        if let available = snapshot.availableDisplayCount, available > count {
+            detail = "\(count) of \(available) available screens selected for sharing."
+        } else {
+            detail = "\(count) \(plural(count, "screen", "screens")) selected for sharing."
+        }
         return SetupCheck(id: .displays, track: .viewing, title: title, status: .ready,
                           detail: detail, nextStep: nil)
     }
@@ -249,7 +265,7 @@ public struct SetupReadiness: Sendable, Equatable {
     }
 
     private static func sharingCheck(_ snapshot: SetupSnapshot) -> SetupCheck {
-        let title = "Screen sharing running"
+        let title = "Screen sharing"
         if snapshot.preparing {
             return SetupCheck(id: .sharing, track: .viewing, title: title, status: .inProgress,
                               detail: "Preparing capture for the connected displays.", nextStep: nil)
@@ -314,10 +330,10 @@ public struct SetupReadiness: Sendable, Equatable {
     }
 
     private static func testInputCheck(_ snapshot: SetupSnapshot, live: Bool) -> SetupCheck {
-        let title = "Test input enabled"
+        let title = "Gesture testing"
         guard snapshot.testMode else {
             return SetupCheck(id: .testInput, track: .testInput, title: title, status: .inactive,
-                              detail: "Test mode is off, so gestures are set to control the Mac for real.",
+                              detail: "Gesture testing is off. Mac control has its own permission and input settings.",
                               nextStep: nil)
         }
         if live, snapshot.controlEnabled {
@@ -350,11 +366,11 @@ public struct SetupReadiness: Sendable, Equatable {
         }
         return SetupCheck(id: .accessibility, track: .macControl, title: title, status: .inactive,
                           detail: "Not allowed. Test mode does not need it.",
-                          nextStep: "Allow Accessibility before you turn Test mode off.")
+                          nextStep: "To control the Mac, turn off Test mode in Diagnostics, then choose Allow Accessibility.")
     }
 
     private static func macControlCheck(_ snapshot: SetupSnapshot, live: Bool) -> SetupCheck {
-        let title = "Mac control enabled"
+        let title = "Pointer and keyboard control"
         guard !snapshot.testMode else {
             return SetupCheck(id: .macControl, track: .macControl, title: title, status: .inactive,
                               detail: "Test mode is on, so no pointer or keyboard events reach macOS.",

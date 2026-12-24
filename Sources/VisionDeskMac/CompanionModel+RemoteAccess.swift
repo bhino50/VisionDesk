@@ -21,6 +21,7 @@ extension CompanionModel {
     /// Checks a remote start in the order that costs least: the saved address, that this Mac has it,
     /// then the pairing key. Only `.ready` goes on to capture.
     func checkRemoteStart() -> RemoteStartCheck {
+        guard !remoteConfiguration.forgetPending else { return .stop(Self.retryForget) }
         guard let endpoint = RemoteAccessReview.endpoint(from: remoteConfiguration.address) else {
             return .stop("Remote host configuration is invalid. Enable remote access again.")
         }
@@ -49,6 +50,8 @@ extension CompanionModel {
         }
     }
 
+    static let retryForget = "The old VPN key is still pending removal. Choose Forget VPN Pairing again before enabling remote access."
+
     /// The login keychain may still be locked just after login, so this retries cheaply before any
     /// capture preparation instead of latching unattended sharing off.
     private static let keychainMayBeLocked = "Could not read the remote pairing key. Keychain may still be locked."
@@ -57,6 +60,10 @@ extension CompanionModel {
     /// preferences apply on their own, so Update and Return never drop a connected headset.
     @discardableResult
     func configureRemoteAccess(address: String, allowControl: Bool, keepAwake: Bool) -> RemoteAccessChange {
+        guard !remoteConfiguration.forgetPending else {
+            remoteFeedback = .problem(Self.retryForget)
+            return .refused
+        }
         guard let endpoint = RemoteAccessReview.endpoint(from: address) else {
             remoteFeedback = RemoteAccessReview.unreadable(localAddresses: localAddresses())
             return .refused
@@ -74,7 +81,7 @@ extension CompanionModel {
         guard screenCaptureAccess() else { remoteFeedback = .needsScreenRecording; return .refused }
         guard !allowControl || refreshControlPermission() else { remoteFeedback = .needsAccessibility; return .refused }
         let firstPairing = !remoteConfiguration.enabled
-        let sharingWasStopped = remoteConfiguration.enabled && remoteConfiguration.sharingStopped
+        let remainStopped = remoteConfiguration.enabled && remoteConfiguration.sharingPaused
         var newKey: PairingKey?
         do {
             if try loadRemoteKey() == nil {
@@ -87,25 +94,34 @@ extension CompanionModel {
             return .refused
         }
         stop(headsetNotice: firstPairing ? HeadsetNotice.remoteTurnedOn : HeadsetNotice.addressChanged)
+        // An existing VPN key is never revealed implicitly. End any nearby key
+        // reveal before changing which pairing the window describes.
+        hidePairingKey()
+        // Leave diagnostics before switching into the remote configuration so its
+        // revocation applies to the outgoing mode rather than overwriting VPN pause state.
+        testMode = false
         // An address edit does not renew input consent or erase a saved Stop.
         ownerPausedControl = remoteConfiguration.ownerPaused
         peerPausedControl = remoteConfiguration.peerPaused
         adoptRemoteConfiguration(RemoteHostConfiguration(enabled: true, address: endpoint.formatted,
                                                          allowControl: allowControl, keepAwake: keepAwake,
                                                          ownerPaused: ownerPausedControl, peerPaused: peerPausedControl,
-                                                         sharingStopped: sharingWasStopped))
-        testMode = false
+                                                         sharingPaused: remainStopped))
+        let pauseNote = allowControl && ownerPausedControl
+            ? " Mac control is paused until you choose Enable Mac Control on this Mac while connected."
+            : ""
         if let newKey {
             revealPairingKey(newKey, for: keyReveal.firstPairing)
-            remoteFeedback = .done("Remote access is on. On Vision Pro, add this Mac with its address and pairing key.")
+            remoteFeedback = .done("Remote access is on. On Vision Pro, add this Mac with its address and pairing key.\(pauseNote)")
         } else {
             remoteFeedback = firstPairing
-                ? .done("Remote access is on. Your saved Vision Pro pairing still works.")
-                : .done("Address changed to \(endpoint.host). On Vision Pro, add this Mac again with the new address.")
+                ? .done("Remote access is on. Your saved Vision Pro pairing still works.\(pauseNote)")
+                : .done("Address changed to \(endpoint.host). On Vision Pro, add this Mac again with the new address.\(pauseNote)")
         }
-        if sharingWasStopped {
-            remoteFeedback = .done("Address saved. Sharing remains stopped. Choose Start Sharing when you are ready.")
-            return .saved
+        if remainStopped {
+            remoteFeedback = .done("Address saved. Choose Start Sharing when you want to reconnect.\(pauseNote)")
+            status = "Sharing stopped."
+            return .savedWhileStopped
         }
         start(allowControl: allowControl)
         return .restarted
@@ -114,18 +130,22 @@ extension CompanionModel {
     /// Turns remote access off and forgets its pairing key, so every headset has to pair again.
     /// The panel asks the owner to confirm first.
     func disableRemoteAccess() {
-        stop(headsetNotice: HeadsetNotice.remoteTurnedOff)
-        hidePairingKey()
-        adoptRemoteConfiguration(.disabled)
-        // Returning to nearby mode must restore its own saved Stop decisions, just as
-        // useNearbyConnection does. Remote consent cannot overwrite nearby consent.
-        ownerPausedControl = lanConfiguration.ownerPaused
-        peerPausedControl = lanConfiguration.peerPaused
+        if remoteConfiguration.enabled {
+            stop(headsetNotice: HeadsetNotice.remoteTurnedOff)
+            hidePairingKey()
+            ownerPausedControl = lanConfiguration.ownerPaused
+            peerPausedControl = lanConfiguration.peerPaused
+        }
+        // Forgetting a dormant VPN pairing leaves the nearby session intact.
+        var pending = RemoteHostConfiguration.disabled
+        pending.forgetPending = true
+        adoptRemoteConfiguration(pending)
         do {
             try deleteRemoteKey()
+            adoptRemoteConfiguration(.disabled)
             remoteFeedback = .done("Remote access is off, and its pairing key is forgotten.")
         } catch {
-            remoteFeedback = .problem("Remote access is off, but the old pairing key could not be removed: \(error.localizedDescription)")
+            remoteFeedback = .problem("Remote access is off. \(Self.retryForget) \(error.localizedDescription)")
         }
     }
 

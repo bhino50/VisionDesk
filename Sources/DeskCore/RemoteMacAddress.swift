@@ -21,7 +21,7 @@ public struct RemoteMacAddress: Sendable, Equatable {
     /// Bounds the work done on untrusted text before anything else runs.
     private static let maximumInputLength = 300
     /// Addresses that are syntactically valid but cannot be dialed.
-    private static let undialableHosts: Set<String> = ["0.0.0.0", "::"]
+    private static let undialableHosts: Set<String> = ["0.0.0.0", "::", "::ffff:0.0.0.0"]
 
     /// Lowercased canonical presentation form. IPv6 literals carry no brackets.
     public let host: String
@@ -33,6 +33,7 @@ public struct RemoteMacAddress: Sendable, Equatable {
         guard port != 0 else { return nil }
         var candidate = host
         if candidate.hasPrefix("["), candidate.hasSuffix("]") {
+            guard candidate.contains(":") else { return nil }
             candidate = String(candidate.dropFirst().dropLast())
         }
         guard let canonical = Self.canonicalHost(candidate) else { return nil }
@@ -135,8 +136,10 @@ public struct RemoteMacAddress: Sendable, Equatable {
     }
 
     private static func canonicalHost(_ host: String) -> String? {
+        // Reject '%' explicitly: Darwin's inet_pton(AF_INET6) accepts zone IDs and
+        // either drops them (e.g. "::1%lo0" -> "::1") or embeds KAME scope bits.
         guard !host.isEmpty, host.utf8.count <= maximumHostLength,
-              host.utf8.allSatisfy(isPrintableASCII) else { return nil }
+              host.utf8.allSatisfy(isPrintableASCII), !host.contains("%") else { return nil }
         let lowered = host.lowercased()
         // Colons never appear in a host name, so a colon means IPv6 or nothing.
         if lowered.contains(":") {

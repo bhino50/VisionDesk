@@ -51,6 +51,16 @@ final class RememberedMacTests: XCTestCase {
         XCTAssertThrowsError(try JSONDecoder().decode(RememberedMac.self, from: damagedAlone))
     }
 
+    func testLegacyAddressKeepsPendingStopAcrossCanonicalizationAndRelaunch() throws {
+        let legacy = Data(#"{"address":"Mac-Studio.Local","name":"Studio"}"#.utf8)
+        let mac = try JSONDecoder().decode(RememberedMac.self, from: legacy)
+        XCTAssertEqual(mac.route, .address("mac-studio.local:58271"))
+        let restored = PendingStopsCodec.decode(PendingStopsCodec.encode([mac.route]))
+        XCTAssertTrue(PendingStopsCodec.requiresStop(for: .address("mac-studio.local:58271"), in: restored))
+        let damaged = Data(#"{"address":"bad/address","name":"Studio"}"#.utf8)
+        XCTAssertThrowsError(try JSONDecoder().decode(RememberedMac.self, from: damaged))
+    }
+
     /// The production store over a suite of its own. A saved service reads back through a new
     /// store, as after a relaunch, and data that cannot be read is no saved Mac rather than a crash.
     func testThePreferenceStoreKeepsASavedServiceAcrossLaunches() throws {

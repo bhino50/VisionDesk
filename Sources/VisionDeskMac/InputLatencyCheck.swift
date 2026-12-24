@@ -78,7 +78,7 @@ final class InputLatencyCheck {
         window.contentView = view
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(view)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         defer { input.release(); window.close() }
         try? await Task.sleep(nanoseconds: 500_000_000)
         let server = DeskServer()
@@ -262,6 +262,7 @@ final class InputLatencyCheck {
 
     private func write(_ report: [String: Any]) {
         var report = report
+        report["reportID"] = ProcessInfo.processInfo.visionDeskReportID
         report["timestamp"] = ISO8601DateFormatter().string(from: Date())
         let url = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("input-latency-check.json")
         do { try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]).write(to: url, options: .atomic) }

@@ -11,20 +11,46 @@ final class CompanionModel: ObservableObject {
     @Published var displays: [DisplayInfo] = []
     @Published private(set) var availableDisplays: [DisplayInfo] = []
     @Published var selectedDisplayIDs: Set<UInt32>?
+    @Published private(set) var displayQuality: DisplayQuality
+    private let saveDisplayQuality: (DisplayQuality) -> Void
+    @Published private(set) var targetFrameRate: TargetFrameRate
+    private let saveTargetFrameRate: (TargetFrameRate) -> Void
+    @Published private(set) var allowClipboard: Bool
+    private let saveAllowClipboard: (Bool) -> Void
+    private let readClipboard: () -> String?
+    private let writeClipboard: (String) -> Void
     let saveDisplaySelection: (Set<UInt32>?) -> Void
     let resolveDisplaySelection: (([DisplayInfo]) -> Set<UInt32>?)?
-    /// The companion's own thumbnails. Refreshed at most once per watchdog tick, and only for
-    /// displays whose image changed: every publication redraws the whole companion and menu
-    /// bar, and drawing a new thumbnail decodes a full-size JPEG on the main thread — the thread
-    /// that applies headset input.
-    @Published var previews: [UInt32: NSImage] = [:]
-    @Published var status = "Ready. Connect your displays, then start sharing."
+    let displayIdentityProvider: ((UInt32) -> String?)?
+    @Published private var sessionStatus: String?
+    var status: String {
+        get {
+            if let sessionStatus { return sessionStatus }
+            if displays.isEmpty {
+                return availableDisplays.isEmpty ? "Connect or wake a screen to start sharing."
+                                                : "Choose a screen under Displays to start sharing."
+            }
+            guard screenPermission else { return "Allow Screen Recording so VisionDesk can share your selected screens." }
+            return "Choose Start Sharing to make this Mac available on Vision Pro."
+        }
+        set { sessionStatus = newValue }
+    }
     @Published var pairingKey = ""
     @Published var sharing = false
     @Published var busy = false
     @Published var connected = false
     @Published var controlEnabled = false
-    @Published var testMode = false { didSet { if oldValue != testMode { revoke("Input mode changed. Enable it again on this Mac.") } } }
+    @Published var testMode = false {
+        didSet {
+            guard oldValue != testMode else { return }
+            // Do not replace a pre-existing Stop when entering diagnostics. An
+            // active real grant must be suspended, and leaving diagnostics always
+            // requires a deliberate real-input grant at the Mac.
+            let armed = sessionRequestedControl && !ownerPausedControl && !peerPausedControl
+            revoke("Input mode changed. Enable it again on this Mac.",
+                   ownerPause: !testMode || controlEnabled || autoEnablePending || armed)
+        }
+    }
     /// True while an automatic restart is scheduled, so the owner can always stop it.
     @Published private(set) var restartPending = false
     // Diagnostic counters must not redraw the companion and menu bar for every input or frame.
@@ -40,6 +66,10 @@ final class CompanionModel: ObservableObject {
     private(set) var encodedByteCount = 0
     var videoEncoderCount: Int { captures.filter(\.isEncodingVideo).count }
     var sendingH264: Bool { peerUsesVideo }
+    private(set) var videoReceipts = 0
+    private(set) var decodeRoundTripMS: Double?
+    var feedbackEnabled: Bool { peerSupportsFrameFeedback && peerUsesVideo }
+    var singleMessageClicks: Bool { peerSupportsAtomicClicks && connected }
     /// Whether a headset session is attached, which decides whether anyone but this companion
     /// is looking at the JPEG output.
     var isHeadsetAttached: Bool { channel != nil }
@@ -56,8 +86,32 @@ final class CompanionModel: ObservableObject {
     /// Whether Stop Sharing has something to stop: a session, its preparation, a scheduled
     /// restart, or an armed automatic one.
     var canStopSharing: Bool { sharing || busy || restartPending || autoRecoveryArmed }
+
+    var connectionTitle: String {
+        if connected { return "Vision Pro connected" }
+        if sharing { return "Ready to connect" }
+        if busy { return "Preparing screens" }
+        if restartPending { return "Retry scheduled" }
+        if autoRecoveryArmed { return "Sharing paused" }
+        return manuallyStopped ? "Sharing stopped" : "Connect your Vision Pro"
+    }
+
+    var connectionSubtitle: String {
+        if connected {
+            let count = displays.count
+            let screens = count == 1 ? "1 screen" : "\(count) screens"
+            return remoteConfiguration.enabled ? "Sharing \(screens) by address."
+                                               : "Sharing \(screens) on your local network."
+        }
+        if sharing {
+            return remoteConfiguration.enabled ? "On Vision Pro, choose Connect by Address in VisionDesk."
+                                               : "On Vision Pro, select this Mac in Nearby Macs."
+        }
+        return "Choose which screens to share and whether to allow control."
+    }
+
     /// Fires for every image a capture delivers, idle repeats included, so a diagnostic can
-    /// confirm capture is alive without depending on how often the thumbnails are redrawn.
+    /// confirm capture is alive independently of the companion UI.
     let imageDelivered = PassthroughSubject<UInt32, Never>()
     @Published var screenPermission = false
     @Published var inputPermission = false
@@ -75,6 +129,8 @@ final class CompanionModel: ObservableObject {
     @Published private(set) var pairingKeyHidesAt: Date?
     /// The last status this Mac addressed to a connected headset, for diagnostics. Never the key.
     private(set) var lastHeadsetNotice: String?
+    /// The last status message addressed to a connected headset, for correlated-stop diagnostics.
+    private(set) var lastHeadsetStatus: DeskMessage?
     // What remote access reads and writes outside this process. Injected so the checks never read
     // this Mac's interfaces, Keychain, preferences or permission grants.
     let localAddresses: () -> [String]
@@ -95,7 +151,8 @@ final class CompanionModel: ObservableObject {
     /// negotiation the encoders are already running while the headset is still being served
     /// images, and throttling on encoder existence would hold that window at two frames/sec.
     private var videoSendRecovery = VideoSendRecovery()
-    private var peerUsesVideo = false {
+    /// Internal so the behavior harness can exercise delivery without a real capture.
+    var peerUsesVideo = false {
         didSet {
             guard oldValue != peerUsesVideo else { return }
             videoSendRecovery = VideoSendRecovery()
@@ -103,8 +160,24 @@ final class CompanionModel: ObservableObject {
             captures.forEach { $0.setDeliveringVideo(peerUsesVideo) }
         }
     }
-    private var peerSupportsVideo = false
-    private var lastKeyframeRequest: [UInt32: TimeInterval] = [:]
+    private var peerSupportsWindowPacing = false
+    private var displayDemand = DisplayDemand()
+    private var peerSupportsAtomicClicks = false
+    private var peerSupportsFrameFeedback = false
+    private var peerSupportsVideo = false {
+        didSet {
+            if !peerSupportsVideo {
+                peerSupportsFrameFeedback = false
+                peerSupportsWindowPacing = false
+                displayDemand = DisplayDemand()
+                updateCaptureRates()
+                peerSupportsAtomicClicks = false
+                videoReceipts = 0
+                decodeRoundTripMS = nil
+            }
+        }
+    }
+    private(set) var lastKeyframeRequest: [UInt32: TimeInterval] = [:]
     let keepAwake: KeepAwakeHold
     var resumeTask: Task<Void, Never>? {
         didSet { if restartPending != (resumeTask != nil) { restartPending = resumeTask != nil } }
@@ -118,14 +191,40 @@ final class CompanionModel: ObservableObject {
     var remoteHostingRequested = false
     var lastSelfHealUptime = -Double.infinity
     private var keyHideTask: Task<Void, Never>?
+    private let captureLifecycle = CaptureLifecycle()
+    /// Captures whose native start is still under way, so a stop can silence them at once.
+    private var preparingCaptures: [DisplayCapture] = []
+    private var appLaunchTimeoutTask: Task<Void, Never>?
+    private(set) var videoUnavailableGeneration: Int?
+    private var videoUnavailableReason = ""
     var manuallyStopped = false
     private let server = DeskServer()
     let dockAppLauncher: DockAppLauncher
     private var keyboardReceipts: [UUID: String] = [:]
     private var keyboardReceiptOrder: [UUID] = []
+    private var peerSupportsKeyboardFocus = false
+    private let keyboardFocusProbe = SystemKeyboardFocusProbe()
+    private lazy var keyboardFocusMonitor = KeyboardFocusMonitor(
+        provider: { [keyboardFocusProbe] in await keyboardFocusProbe.read() },
+        emit: { [weak self] message in
+            guard let self, self.peerSupportsKeyboardFocus, self.connected, self.requireAvailableHostSession(suspendActive: false) else { return }
+            if message.textInputFocused == true {
+                guard self.controlEnabled, !self.testMode, self.input.hasPermission,
+                      ProcessInfo.processInfo.systemUptime - self.lastHeartbeat < 1.5,
+                      self.displays.contains(where: { $0.id == message.displayID }) else { return }
+            }
+            self.channel?.send(message)
+        })
+    private var peerSupportsExtendedKeyboardKeys = false
     private var peerSupportsKeyboardAcknowledgements = false
+    /// Internal so the behavior harness can exercise correlated stop replies without opening a socket.
+    var peerSupportsStopAcknowledgements = false
+    /// Internal so the behavior harness can exercise clipboard and system-shortcut gating without opening a socket.
+    var peerSupportsClipboardSync = false
+    var peerOfferedClipboardSync = false
+    var peerSupportsSystemShortcutKeys = false
     private var peerSupportsDockLauncher = false
-    private var appLaunchInFlight = false
+    private var appLaunchInFlight: Bool { appLaunchToken != nil }
     private var appLaunchToken: UUID?
     private var lastAppLaunch = -Double.infinity
     private var lastAppCatalog = -Double.infinity
@@ -141,17 +240,16 @@ final class CompanionModel: ObservableObject {
         }
     }
     private var captures: [DisplayCapture] = []
-    private var preparingCaptures: [DisplayCapture] = []
-    private let captureLifecycle = CaptureLifecycle()
-    /// An encoder may fail during asynchronous preparation, before `captures` is installed.
-    /// Remember that session-wide fallback so later staged displays inherit it too.
-    private(set) var videoFallbackReason: String?
-    private var latestFrames: [UInt32: Data] = [:]
-    /// Displays whose newest image has not reached `previews` yet.
-    private var stalePreviews = Set<UInt32>()
+    /// JPEG sent on attach and on fallback. No companion view displays the screen contents.
+    private(set) var latestFrames: [UInt32: Data] = [:]
     /// The inventory the current session was built from, before ScreenCaptureKit narrowed it.
     /// Nil whenever nothing is being shared, which a display notification treats as changed.
-    var sessionInventory: [DisplayInfo]?
+    var sessionInventory: [DisplayInfo]? {
+        didSet { sessionPixelWidths = sessionInventory.map(pixelWidths) ?? [:] }
+    }
+    /// `DisplayInfo` is unchanged when a display only switches between 1x and Retina.
+    private(set) var sessionPixelWidths: [UInt32: Int] = [:]
+    private let backingPixelWidth: @MainActor (DisplayInfo) -> Int
     private var lastHeartbeat = -Double.infinity
     private var rateStart = ProcessInfo.processInfo.systemUptime
     private var rateCount = 0
@@ -172,8 +270,13 @@ final class CompanionModel: ObservableObject {
     static let pausedUntilUnlockedStatus = "Remote sharing is paused until this Mac is unlocked."
 
     init(selectedDisplayIDs: Set<UInt32>? = nil,
+         displayQuality: DisplayQuality = .automatic,
+         saveDisplayQuality: @escaping (DisplayQuality) -> Void = { _ in },
+         targetFrameRate: TargetFrameRate = .auto,
+         saveTargetFrameRate: @escaping (TargetFrameRate) -> Void = { _ in },
          saveDisplaySelection: @escaping (Set<UInt32>?) -> Void = { _ in },
          resolveDisplaySelection: (([DisplayInfo]) -> Set<UInt32>?)? = nil,
+         displayIdentity: ((UInt32) -> String?)? = nil,
          lanConfiguration: LANHostConfiguration = .disabled,
          loadLANKey: @escaping () throws -> PairingKey? = LANHostKeychain.load,
          saveLANKey: @escaping (PairingKey) throws -> Void = LANHostKeychain.save,
@@ -189,17 +292,37 @@ final class CompanionModel: ObservableObject {
         try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
     },
          inventory: @escaping @MainActor () -> [DisplayInfo] = CompanionModel.liveInventory,
+         backingPixelWidth: @escaping @MainActor (DisplayInfo) -> Int = {
+        DisplayCapture.backingPixelWidth(for: $0.id, logicalWidth: Int($0.pointWidth))
+    },
          liveSession: @escaping () -> HostSessionObservation = HostSessionObservation.current,
          keepAwake: KeepAwakeHold = KeepAwakeHold(),
          uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          screenCaptureAccess: @escaping () -> Bool = { CGPreflightScreenCaptureAccess() },
          controlAccess: InputPermissionCache = InputPermissionCache(),
          keyReveal: PairingKeyReveal = .standard,
-         dockAppLauncher: DockAppLauncher? = nil) {
+         dockAppLauncher: DockAppLauncher? = nil,
+         allowClipboard: Bool = false,
+         saveAllowClipboard: @escaping (Bool) -> Void = { _ in },
+         readClipboard: @escaping () -> String? = { NSPasteboard.general.string(forType: .string) },
+         writeClipboard: @escaping (String) -> Void = { text in
+             let pasteboard = NSPasteboard.general
+             _ = pasteboard.clearContents()
+             _ = pasteboard.setString(text, forType: .string)
+         }) {
         self.dockAppLauncher = dockAppLauncher ?? DockAppLauncher()
         self.selectedDisplayIDs = selectedDisplayIDs
+        self.displayQuality = displayQuality
+        self.saveDisplayQuality = saveDisplayQuality
+        self.targetFrameRate = targetFrameRate
+        self.saveTargetFrameRate = saveTargetFrameRate
+        self.allowClipboard = allowClipboard
+        self.saveAllowClipboard = saveAllowClipboard
+        self.readClipboard = readClipboard
+        self.writeClipboard = writeClipboard
         self.saveDisplaySelection = saveDisplaySelection
         self.resolveDisplaySelection = resolveDisplaySelection
+        self.displayIdentityProvider = displayIdentity
         self.lanConfiguration = lanConfiguration
         self.loadLANKey = loadLANKey
         self.saveLANKey = saveLANKey
@@ -214,15 +337,15 @@ final class CompanionModel: ObservableObject {
         self.saveRemoteConfiguration = saveRemoteConfiguration
         self.contentProvider = contentProvider
         self.inventoryProvider = inventory
+        self.backingPixelWidth = backingPixelWidth
         self.liveSession = liveSession
         self.keepAwake = keepAwake
         self.uptime = uptime
         self.screenCaptureAccess = screenCaptureAccess
         self.keyReveal = keyReveal
         self.remoteConfiguration = remoteConfiguration
-        self.manuallyStopped = remoteConfiguration.enabled && remoteConfiguration.sharingStopped
         input = InputOutput(permission: controlAccess)
-        hostSession.apply(liveSession())
+        hostSession.apply(liveSession(), at: self.uptime())
         inputPermission = input.hasPermission
         timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.watchdog() }
@@ -254,24 +377,118 @@ final class CompanionModel: ObservableObject {
     func refreshControlPermission() -> Bool {
         let allowed = input.hasPermission
         if allowed != inputPermission { inputPermission = allowed }
+        // Release a held drag and update both ends even when no further input arrives.
+        if !allowed, controlEnabled, !testMode { revoke(HeadsetNotice.controlNeedsAccessibility) }
         return allowed
     }
 
-    func requestInputPermission() { input.requestPermission(); inputPermission = input.hasPermission }
+    func requestInputPermission() { input.requestPermission(); refreshControlPermission() }
+
+    static let displayQualityPreference = "VisionDesk.displayQuality"
+    static let defaultTargetFrameRateKey = "VisionDesk.targetFrameRate"
+    static let allowClipboardPreference = "VisionDesk.allowClipboard"
+
+    static func loadDisplayQuality(defaults: UserDefaults = .standard) -> DisplayQuality {
+        DisplayQuality(savedValue: defaults.string(forKey: displayQualityPreference))
+    }
+
+    static func persistDisplayQuality(_ quality: DisplayQuality, defaults: UserDefaults = .standard) {
+        defaults.set(quality.rawValue, forKey: displayQualityPreference)
+    }
+
+    static func loadTargetFrameRate(defaults: UserDefaults = .standard) -> TargetFrameRate {
+        TargetFrameRate(savedValue: defaults.integer(forKey: defaultTargetFrameRateKey))
+    }
+
+    static func persistTargetFrameRate(_ rate: TargetFrameRate, defaults: UserDefaults = .standard) {
+        defaults.set(rate.rawValue, forKey: defaultTargetFrameRateKey)
+    }
+
+    static func loadAllowClipboard(defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: allowClipboardPreference)
+    }
+
+    static func persistAllowClipboard(_ allowed: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(allowed, forKey: allowClipboardPreference)
+    }
+
+    /// Settings never restart capture or renew sharing/control that the owner stopped.
+    @discardableResult
+    func setDisplayQuality(_ quality: DisplayQuality) -> Bool {
+        guard !canStopSharing else { return false }
+        guard displayQuality != quality else { return true }
+        saveDisplayQuality(quality)
+        displayQuality = quality
+        return true
+    }
+
+    /// Settings never restart capture or renew sharing/control that the owner stopped.
+    @discardableResult
+    func setTargetFrameRate(_ rate: TargetFrameRate) -> Bool {
+        guard !canStopSharing else { return false }
+        guard targetFrameRate != rate else { return true }
+        saveTargetFrameRate(rate)
+        targetFrameRate = rate
+        return true
+    }
+
+    func applyDisplayQuality(_ quality: DisplayQuality) {
+        guard displayQuality != quality else { return }
+        saveDisplayQuality(quality)
+        displayQuality = quality
+        restartIfSharing()
+    }
+
+    func applyTargetFrameRate(_ rate: TargetFrameRate) {
+        guard targetFrameRate != rate else { return }
+        saveTargetFrameRate(rate)
+        targetFrameRate = rate
+        restartIfSharing()
+    }
+
+    func setAllowClipboard(_ allowed: Bool) {
+        guard allowClipboard != allowed else { return }
+        saveAllowClipboard(allowed)
+        allowClipboard = allowed
+        if allowed, connected, peerOfferedClipboardSync, !peerSupportsClipboardSync {
+            peerSupportsClipboardSync = channel?.send(DeskMessage(kind: "capabilities", videoCodec: DeskMessage.supportedVideoCodec,
+                                                                  clipboardSync: true)) == true
+        }
+    }
+
+    private func restartIfSharing() {
+        guard sharing, !busy else { return }
+        let hadControl = reconnectControlAllowed
+        let retainAwake = remoteConfiguration.enabled && remoteConfiguration.keepAwake
+        stop(manual: false, retainKeepAwake: retainAwake, headsetNotice: HeadsetNotice.restarting)
+        start(allowControl: hadControl, resetControlPause: false)
+    }
 
     func start(allowControl: Bool = false, resetControlPause: Bool = true) {
         guard !sharing, !busy else { return }
-        // Automatic starts cannot renew availability revoked by the owner.
-        if remoteConfiguration.enabled && remoteConfiguration.sharingStopped {
-            guard resetControlPause else { return }
-            var configuration = remoteConfiguration
-            configuration.sharingStopped = false
-            adoptRemoteConfiguration(configuration)
+        // Only the owner's own Start can undo the owner's saved Stop.
+        guard resetControlPause || !remoteConfiguration.enabled || !remoteConfiguration.sharingPaused else { return }
+        if let pending = resumeTask {
+            pending.cancel()
+            resumeTask = nil
         }
         manuallyStopped = false
         remoteHostingRequested = true
+        func clearRemoteSharingPause() {
+            guard remoteConfiguration.enabled && remoteConfiguration.sharingPaused else { return }
+            var configuration = remoteConfiguration
+            configuration.sharingPaused = false
+            adoptRemoteConfiguration(configuration)
+        }
         if !remoteConfiguration.enabled { setLANAvailability(true) }
+        // Explicit local starts may clear a stale session latch only when live OS state is
+        // affirmatively available; unattended starts (`resetControlPause == false`) stay latched.
+        if resetControlPause && hostSession.blocksResume && liveSession().isAvailable {
+            hostSession = HostSessionFlags()
+            remoteSuspended = false
+        }
         if !requireAvailableHostSession(suspendActive: false) {
+            clearRemoteSharingPause()
             // Paused exactly like a lock, so the display must not be kept awake behind it.
             keepAwake.release()
             status = Self.pausedUntilUnlockedStatus; return
@@ -279,6 +496,7 @@ final class CompanionModel: ObservableObject {
         refreshInventory()
         let arrangement = displays
         guard !arrangement.isEmpty else {
+            clearRemoteSharingPause()
             keepAwake.release()
             status = displaySelectionUnavailableStatus
             return
@@ -290,8 +508,8 @@ final class CompanionModel: ObservableObject {
         if remoteConfiguration.enabled {
             switch checkRemoteStart() {
             case .stop(let reason): stop(); status = reason; return
-            case .retry(let reason): manuallyStopped = false; recoverRemote(after: reason); return
-            case .ready(let endpoint, let key): remote = (endpoint, key)
+            case .retry(let reason): clearRemoteSharingPause(); manuallyStopped = false; recoverRemote(after: reason); return
+            case .ready(let endpoint, let key): clearRemoteSharingPause(); remote = (endpoint, key)
             }
         } else { remote = nil }
         let plan: HostListenerPlan
@@ -308,77 +526,104 @@ final class CompanionModel: ObservableObject {
                 recoverRemote(after: "Could not access saved pairing. Unlock Keychain, then try again."); return
             }
         }
+        catch is FirstPairingSaveFailure {
+            stop(); status = "Could not save the first pairing key. Unlock Keychain, then start sharing again."; return
+        }
         catch { recoverRemote(after: "Could not access saved pairing. Unlock Keychain, then try again."); return }
         manuallyStopped = false
         sessionRequestedControl = allowControl || reconnectControlAllowed
         encodedFrameCounts = [:]; encodedByteCount = 0
         busy = true; generation += 1
         let token = generation
-        videoFallbackReason = nil
         sessionInventory = arrangement
         status = "Preparing connected displays…"
-        captureLifecycle.start { [self] in
-            guard generation == token else { return }
+        let provider = contentProvider
+        captureLifecycle.start { [weak self] in
+            // Checked without holding the model: preparation can wait on macOS for a long time.
+            guard self?.generation == token else { return }
             var staged: [DisplayCapture] = []
             do {
-                let content = try await contentProvider()
-                guard generation == token else { return }
-                refreshInventory()
-                sessionInventory = displays
-                let sources = content.displays.filter { display in displays.contains { $0.id == display.displayID } }
-                try DisplayCapturePlan.validate(inventory: displays, capturableIDs: Set(sources.map(\.displayID)))
-                let videoDelivery = OrderedVideoDelivery { [weak self] frames, losses in
-                    guard let self, self.generation == token else { return }
-                    self.deliverVideo(frames, losses: losses)
-                }
-                for display in sources {
-                    let delivery = LatestFrameDelivery { [weak self] id, jpeg in
+                let content = try await provider()
+                let pending: [DisplayCapture]
+                do {
+                    guard let self, self.generation == token, self.requireAvailableHostSession() else { return }
+                    self.refreshInventory()
+                    self.sessionInventory = self.displays
+                    let sources = content.displays.filter { display in self.displays.contains { $0.id == display.displayID } }
+                    try DisplayCapturePlan.validate(inventory: self.displays, capturableIDs: Set(sources.map(\.displayID)))
+                    let videoDelivery = OrderedVideoDelivery { [weak self] frames, losses in
                         guard let self, self.generation == token else { return }
-                        self.deliverImage(jpeg, displayID: id)
+                        self.deliverVideo(frames, losses: losses)
                     }
-                    let capture = DisplayCapture(display: display, onFrame: { id, jpeg in
-                        delivery.submit(id: id, jpeg: jpeg)
-                    }, onEncodedFrame: { id, frame in videoDelivery.submit(id: id, frame: frame) },
-                       onVideoUnavailable: { [weak self] reason in
-                        Task { @MainActor in
+                    let quality = self.displayQuality.profile(displayCount: sources.count)
+                    let frameRate = VideoPacer.frameRate(screens: sources.count, remote: self.remoteConfiguration.enabled, quality: self.displayQuality, target: self.targetFrameRate)
+                    let ceiling = VideoPacer.frameRate(screens: 1, remote: self.remoteConfiguration.enabled, quality: self.displayQuality, target: self.targetFrameRate)
+                    pending = try sources.map { display in
+                        let delivery = LatestFrameDelivery { [weak self] id, jpeg in
                             guard let self, self.generation == token else { return }
-                            self.degradeToImageUpdates(reason)
+                            if let jpeg { self.deliverImage(jpeg, displayID: id) }
+                            else { self.latestFrames.removeValue(forKey: id) }
                         }
-                    }, onFailure: { [weak self] failure in
-                        Task { @MainActor in
-                            guard let self, self.generation == token else { return }
-                            self.captureEnded(failure)
-                        }
-                    })
-                    staged.append(capture)
-                    preparingCaptures = staged
-                    if videoFallbackReason != nil { capture.disableVideo() }
-                    try await capture.start()
-                    guard generation == token else { for capture in staged { await capture.stop() }; return }
+                        return try DisplayCapture(display: display, quality: quality, frameRate: frameRate, maximumFrameRate: ceiling, remote: self.remoteConfiguration.enabled, onFrame: { id, jpeg in
+                            delivery.submit(id: id, jpeg: jpeg)
+                        }, onEncodedFrame: { id, frame in videoDelivery.submit(id: id, frame: frame) },
+                           onVideoUnavailable: { [weak self] reason in
+                            Task { @MainActor in
+                                guard let self, self.generation == token else { return }
+                                self.degradeToImageUpdates(reason)
+                            }
+                        }, onFailure: { [weak self] failure in
+                            Task { @MainActor in
+                                guard let self, self.generation == token else { return }
+                                self.captureEnded(failure)
+                            }
+                        })
+                    }
                 }
-                captures = staged
-                preparingCaptures = []
+                for capture in pending {
+                    staged.append(capture)
+                    self?.preparingCaptures = staged
+                    try await capture.start()
+                    let stillActive: Bool = {
+                        guard let self, self.generation == token else { return false }
+                        return self.requireAvailableHostSession()
+                    }()
+                    guard stillActive else {
+                        for capture in staged { await capture.stop() }
+                        return
+                    }
+                }
+                guard let self, self.generation == token else {
+                    for capture in staged { await capture.stop() }
+                    return
+                }
+                self.captures = staged
+                self.preparingCaptures = []
+                if self.videoUnavailableGeneration == token {
+                    self.peerUsesVideo = false
+                    staged.forEach { $0.disableVideo() }
+                }
                 // A capture built after these were last set has to inherit them; `didSet` only
                 // reaches the captures that already existed when the value changed.
-                let attached = isHeadsetAttached
-                staged.forEach { $0.setDeliveringVideo(peerUsesVideo); $0.setHeadsetAttached(attached) }
-                server.onStatus = { [weak self] status in self?.status = status }
-                server.onStopped = { [weak self] reason in self?.recoverRemote(after: reason) }
-                server.onConnection = { [weak self] connection in self?.attach(connection) }
-                try server.start(key: plan.key, name: plan.name, port: plan.port,
-                                 allowReconnect: plan.allowsReconnect, bindHost: plan.bindHost)
-                listenerKeepsPairing = true
-                if remote != nil && remoteConfiguration.keepAwake { keepAwake.hold() } else { keepAwake.release() }
+                let attached = self.isHeadsetAttached
+                staged.forEach { $0.setDeliveringVideo(self.peerUsesVideo); $0.setHeadsetAttached(attached) }
+                self.server.onStatus = { [weak self] status in self?.status = status }
+                self.server.onStopped = { [weak self] reason in self?.recoverRemote(after: reason) }
+                self.server.onConnection = { [weak self] connection in self?.attach(connection) }
+                try self.server.start(key: plan.key, name: plan.name, port: plan.port,
+                                      allowReconnect: plan.allowsReconnect, bindHost: plan.bindHost)
+                self.listenerKeepsPairing = true
+                if remote != nil && self.remoteConfiguration.keepAwake { self.keepAwake.hold() } else { self.keepAwake.release() }
                 // The backoff starts over only once this session has stayed up; see the watchdog.
-                sharing = true; busy = false; sharingStartedUptime = uptime()
-                screenPermission = true
-                let ready = "Sharing \(displays.count) of \(availableDisplays.count) displays. Choose this Mac in VisionDesk on Vision Pro."
-                status = videoFallbackReason.map { "\(ready) \($0)" } ?? ready
+                self.sharing = true; self.busy = false; self.sharingStartedUptime = self.uptime()
+                self.screenPermission = true
+                let ready = "Sharing \(self.displays.count) of \(self.availableDisplays.count) connected screens."
+                self.status = self.videoUnavailableGeneration == token ? "\(ready) \(self.videoUnavailableReason)" : ready
             } catch {
                 for capture in staged { await capture.stop() }
-                guard generation == token else { return }
-                preparingCaptures = []
-                captureEnded(CaptureFailure(error), while: "Could not start sharing")
+                guard let self, self.generation == token else { return }
+                self.preparingCaptures = []
+                self.captureEnded(CaptureFailure(error), while: "Could not start sharing")
             }
         }
     }
@@ -388,21 +633,44 @@ final class CompanionModel: ObservableObject {
         guard requireAvailableHostSession() else { connection.cancel(); return }
         input.release(); controlEnabled = false
         keyboardReceipts.removeAll(); keyboardReceiptOrder.removeAll()
+        peerSupportsKeyboardFocus = false
+        keyboardFocusMonitor.reset()
+        peerSupportsExtendedKeyboardKeys = false
         peerSupportsKeyboardAcknowledgements = false
-        peerSupportsDockLauncher = false; appLaunchInFlight = false; lastAppLaunch = -.infinity; lastAppCatalog = -.infinity
+        peerSupportsStopAcknowledgements = false
+        peerSupportsClipboardSync = false
+        peerOfferedClipboardSync = false
+        peerSupportsSystemShortcutKeys = false
+        peerSupportsDockLauncher = false; appLaunchToken = nil
+        appLaunchTimeoutTask?.cancel(); appLaunchTimeoutTask = nil
+        lastAppLaunch = -.infinity; lastAppCatalog = -.infinity
         channel = connection; connected = true; peerUsesVideo = false; peerSupportsVideo = false; lastKeyframeRequest = [:]
         // The headset has the key now, and the screen it sees may show it.
         hidePairingKey()
         lastHeartbeat = -Double.infinity
         // A local grant in one connection must not become unattended consent after reconnect.
         let reconnectPermitsControl = reconnectControlAllowed
-        autoEnablePending = sessionRequestedControl && reconnectPermitsControl && !ownerPausedControl && !peerPausedControl
-        connection.onMessage = { [weak self] message in self?.receive(message) }
+        autoEnablePending = !testMode && sessionRequestedControl && reconnectPermitsControl && !ownerPausedControl && !peerPausedControl
+        connection.onMessage = { [weak self, weak connection] message in
+            guard let self, let connection, self.channel === connection else { return }
+            self.receive(message)
+        }
         connection.onState = { [weak self, weak connection] state in
             if case .disconnected(let reason) = state {
                 guard let self, self.channel === connection else { return }
                 if self.persistentHostingRequested {
                     self.input.release(); self.controlEnabled = false; self.connected = false
+                    self.peerSupportsKeyboardFocus = false
+                    self.keyboardFocusMonitor.reset()
+                    self.peerSupportsExtendedKeyboardKeys = false
+                    self.peerSupportsKeyboardAcknowledgements = false
+                    self.peerSupportsStopAcknowledgements = false
+                    self.peerSupportsClipboardSync = false
+                    self.peerOfferedClipboardSync = false
+                    self.peerSupportsSystemShortcutKeys = false
+                    self.peerSupportsDockLauncher = false
+                    self.appLaunchToken = nil
+                    self.appLaunchTimeoutTask?.cancel(); self.appLaunchTimeoutTask = nil
                     self.channel = nil; self.peerUsesVideo = false; self.peerSupportsVideo = false
                     self.status = "Disconnected. Your Mac is ready to reconnect."
                 } else { self.stop(); self.status = reason }
@@ -420,26 +688,47 @@ final class CompanionModel: ObservableObject {
     }
 
     func enableInput() {
-        inputPermission = input.hasPermission
+        refreshControlPermission()
         guard connected, (ProcessInfo.processInfo.systemUptime - lastHeartbeat) < 1.5 else { status = "Connect the headset before enabling input."; return }
         guard requireAvailableHostSession() else { return }
         // Told to the headset too: a heartbeat or Resume Control lands here, and without this the
         // wearer's last word was "Enable input on this Mac if needed."
         guard testMode || inputPermission else { publishStatus(HeadsetNotice.controlNeedsAccessibility); return }
-        ownerPausedControl = false; peerPausedControl = false
-        persistControlPauses()
-        sessionRequestedControl = true
+        // A gesture test grants no Mac input. It belongs only to this link
+        // and must never clear a stored Mac or headset Stop.
+        autoEnablePending = false
+        if !testMode {
+            ownerPausedControl = false; peerPausedControl = false
+            persistControlPauses()
+            sessionRequestedControl = true
+        }
         controlEnabled = true; rateStart = ProcessInfo.processInfo.systemUptime; rateCount = 0
         publishStatus(testMode ? "Test input enabled. Gestures are counted without moving the pointer." : "Mac control enabled for all shared displays.")
     }
 
-    func revoke(_ reason: String = "Input stopped on this Mac.", ownerPause: Bool = true, peerPause: Bool = false) {
+    func revoke(_ reason: String = "Input stopped on this Mac.", ownerPause: Bool = true, peerPause: Bool = false, stopRequestID: String? = nil) {
         autoEnablePending = false
+        keyboardFocusMonitor.reset()
+        // A later control grant cannot authorize a delayed window move from this one.
+        appLaunchToken = nil
+        appLaunchTimeoutTask?.cancel(); appLaunchTimeoutTask = nil
         if ownerPause { ownerPausedControl = true }
         if peerPause { peerPausedControl = true }
         if ownerPause || peerPause { persistControlPauses() }
         input.release(); controlEnabled = false
-        publishStatus(reason)
+        publishStatus(reason, stopRequestID: stopRequestID)
+    }
+
+    /// The owner stopped capture in VisionDesk or the macOS screen-sharing menu.
+    /// Keep that decision separate from automatic teardowns and app termination.
+    func stopSharingByOwner(headsetNotice: String = HeadsetNotice.stopped) {
+        if remoteConfiguration.enabled && !remoteConfiguration.sharingPaused {
+            var configuration = remoteConfiguration
+            configuration.sharingPaused = true
+            adoptRemoteConfiguration(configuration)
+        }
+        hidePairingKey()
+        stop(headsetNotice: headsetNotice)
     }
 
     /// Ends the session. `retainKeepAwake` is only for stops that rebuild capture — remote
@@ -448,69 +737,140 @@ final class CompanionModel: ObservableObject {
     /// stop also ends any failing recovery run, so the next start gets a fresh recovery budget.
     /// `headsetNotice` is what a connected headset is told about why.
     func stop(manual: Bool = true, retainKeepAwake: Bool = false, headsetNotice: String = HeadsetNotice.stopped) {
-        if manual {
-            manuallyStopped = true
-            resumeTask?.cancel(); resumeTask = nil; backoff.reset()
-            // Stop survives a new process and cannot fall back to stale nearby availability.
-            setLANAvailability(false)
-            if remoteConfiguration.enabled && !remoteConfiguration.sharingStopped {
-                var configuration = remoteConfiguration
-                configuration.sharingStopped = true
-                adoptRemoteConfiguration(configuration)
-            }
-        }
+        if manual { if !remoteConfiguration.enabled { setLANAvailability(false) }; manuallyStopped = true; resumeTask?.cancel(); resumeTask = nil; backoff.reset() }
         if !retainKeepAwake { keepAwake.release() }
+        appLaunchTimeoutTask?.cancel(); appLaunchTimeoutTask = nil
+        autoEnablePending = false
+        sessionRequestedControl = false
         peerUsesVideo = false; peerSupportsVideo = false
         keyboardReceipts.removeAll(); keyboardReceiptOrder.removeAll()
+        peerSupportsKeyboardFocus = false
+        keyboardFocusMonitor.reset()
+        peerSupportsExtendedKeyboardKeys = false
         peerSupportsKeyboardAcknowledgements = false
-        peerSupportsDockLauncher = false; appLaunchInFlight = false
+        peerSupportsStopAcknowledgements = false
+        peerSupportsClipboardSync = false
+        peerOfferedClipboardSync = false
+        peerSupportsSystemShortcutKeys = false
+        peerSupportsDockLauncher = false; appLaunchToken = nil
+        advertisedDockApps = []; lastAppCatalog = -Double.infinity
         generation += 1
         input.release(); controlEnabled = false
+        listenerKeepsPairing = false
         tellHeadset(headsetNotice)
         let current = channel; channel = nil
         current?.onState = nil; current?.onMessage = nil
-        listenerKeepsPairing = false
         server.stop(); current?.cancel()
         let oldCaptures = captures + preparingCaptures
         captures = []; preparingCaptures = []
         captureLifecycle.stop(oldCaptures, revoke: { $0.requestStop() }, retire: { await $0.stop() })
-        sharing = false; busy = false; connected = false; previews = [:]; latestFrames = [:]
+        sharing = false; busy = false; connected = false; dropCachedScreenContent()
         // A one-session key ends with its session. A remembered key the owner asked to see stays
         // valid, so it hides when its reveal ends instead.
         if pairingKeyHidesAt == nil { pairingKey = "" }
-        stalePreviews = []; sessionInventory = nil; sharingStartedUptime = nil
+        sessionInventory = nil; sharingStartedUptime = nil
         status = "Sharing stopped."
     }
 
-    private func publishStatus(_ value: String) {
+    private func publishStatus(_ value: String, stopRequestID: String? = nil) {
         status = value
-        tellHeadset(value)
+        tellHeadset(value, stopRequestID: stopRequestID)
     }
 
     /// Sends a status to the connected headset, if there is one.
-    private func tellHeadset(_ value: String) {
+    private func tellHeadset(_ value: String, stopRequestID: String? = nil) {
         guard let channel else { return }
+        let message = headsetStatus(value, stopRequestID: stopRequestID)
         lastHeadsetNotice = value
-        channel.send(headsetStatus(value))
+        lastHeadsetStatus = message
+        channel.send(message)
+    }
+
+    private func updateCaptureRates() {
+        let selected = Set(captures.map(\.id))
+        let expandedDisplays = displayDemand.expanded
+        for capture in captures {
+            let rate = VideoPacer.requestedRate(id: capture.id, displays: selected, expanded: expandedDisplays,
+                                                remote: remoteConfiguration.enabled, quality: displayQuality, target: targetFrameRate)
+            capture.setPresentationRate(rate)
+        }
     }
 
     func receive(_ message: DeskMessage) {
         guard message.isValid else { revoke("Invalid input received. Re-enable locally after checking the client."); return }
-        if message.kind == "capabilities", message.keyboardAcknowledgements == true {
-            peerSupportsKeyboardAcknowledgements = true
-            channel?.send(DeskMessage(kind: "capabilities", videoCodec: DeskMessage.supportedVideoCodec,
-                                      keyboardAcknowledgements: true))
+        if message.kind == "displayDemand" {
+            // Window hints can only pace existing captures. They have no
+            // authority over source selection, input permissions or reconnect.
+            guard peerSupportsWindowPacing, connected, let ids = message.fullSizeDisplayIDs else { return }
+            if displayDemand.update(Set(ids), available: Set(captures.map(\.id))) {
+                updateCaptureRates()
+            }
+            return
         }
-        if message.kind == "capabilities", message.dockLauncher == true {
+        if message.kind == "capabilities", message.windowPacing == true, !peerSupportsWindowPacing {
+            peerSupportsWindowPacing = channel?.send(DeskMessage(kind: "capabilities",
+                videoCodec: DeskMessage.supportedVideoCodec, windowPacing: true)) == true
+        }
+        if message.kind == "frameReceipt" {
+            if peerUsesVideo, peerSupportsFrameFeedback, let id = message.displayID,
+               let sequence = message.decodedSequence {
+                if let duration = captures.first(where: { $0.id == id })?.decoded(sequence) {
+                    // Use the same monotonic clock for both ends of the interval.
+                    // This includes transport and decode, and excludes physical display scanout.
+                    let sample = duration * 1_000
+                    decodeRoundTripMS = decodeRoundTripMS.map { $0 + 0.2 * (sample - $0) } ?? sample
+                    videoReceipts += 1
+                    statisticsDirty = true
+                }
+            }
+            return
+        }
+        if message.kind == "capabilities", message.atomicClicks == true, !peerSupportsAtomicClicks {
+            peerSupportsAtomicClicks = channel?.send(DeskMessage(kind: "capabilities",
+                videoCodec: DeskMessage.supportedVideoCodec, atomicClicks: true)) == true
+        }
+        if message.kind == "capabilities", message.frameFeedback == true, !peerSupportsFrameFeedback {
+            peerSupportsFrameFeedback = channel?.send(DeskMessage(kind: "capabilities",
+                videoCodec: DeskMessage.supportedVideoCodec, frameFeedback: true)) == true
+        }
+        if message.kind == "capabilities", message.extendedKeyboardKeys == true, !peerSupportsExtendedKeyboardKeys {
+            peerSupportsExtendedKeyboardKeys = channel?.send(DeskMessage.extendedKeyboardCapabilities) == true
+        }
+        if message.kind == "capabilities", message.keyboardFocus == true, !peerSupportsKeyboardFocus {
+            peerSupportsKeyboardFocus = channel?.send(DeskMessage(kind: "capabilities", videoCodec: DeskMessage.supportedVideoCodec, keyboardFocus: true)) == true
+        }
+        if message.kind == "capabilities", message.keyboardAcknowledgements == true, !peerSupportsKeyboardAcknowledgements {
+            peerSupportsKeyboardAcknowledgements = channel?.send(DeskMessage(kind: "capabilities", videoCodec: DeskMessage.supportedVideoCodec,
+                                                                             keyboardAcknowledgements: true)) == true
+        }
+        if message.kind == "capabilities", message.stopAcknowledgements == true, !peerSupportsStopAcknowledgements {
+            peerSupportsStopAcknowledgements = channel?.send(DeskMessage(kind: "capabilities", videoCodec: DeskMessage.supportedVideoCodec,
+                                                                         stopAcknowledgements: true)) == true
+        }
+        if message.kind == "capabilities", message.systemShortcutKeys == true, !peerSupportsSystemShortcutKeys {
+            peerSupportsSystemShortcutKeys = channel?.send(DeskMessage(kind: "capabilities", videoCodec: DeskMessage.supportedVideoCodec,
+                                                                       systemShortcutKeys: true)) == true
+        }
+        if message.kind == "capabilities", message.clipboardSync == true, !peerSupportsClipboardSync {
+            if connected { peerOfferedClipboardSync = true }
+            if allowClipboard {
+                peerSupportsClipboardSync = channel?.send(DeskMessage(kind: "capabilities", videoCodec: DeskMessage.supportedVideoCodec,
+                                                                      clipboardSync: true)) == true
+            }
+        }
+        if message.kind == "requestClipboard" { sendClipboard(message); return }
+        if message.kind == "clipboard" { receiveClipboard(message); return }
+        if message.kind == "capabilities", message.dockLauncher == true, !peerSupportsDockLauncher {
             peerSupportsDockLauncher = true
             sendDockApps()
         }
         if message.kind == "requestApps" { sendDockApps(); return }
         if message.kind == "launchApp" { launchDockApp(message); return }
         if message.kind == "capabilities", message.videoCodec == DeskMessage.supportedVideoCodec {
+            let initialOffer = !peerSupportsVideo
             peerSupportsVideo = true
             peerUsesVideo = !captures.isEmpty && captures.allSatisfy(\.isEncodingVideo)
-            captures.forEach { $0.requestKeyframe() }
+            if initialOffer { captures.forEach { $0.requestKeyframe() } }
             return
         }
         if message.kind == "keyframe", let id = message.displayID {
@@ -519,13 +879,18 @@ final class CompanionModel: ObservableObject {
         }
         if message.kind == "heartbeat" {
             lastHeartbeat = ProcessInfo.processInfo.systemUptime
-            if autoEnablePending, !ownerPausedControl, !controlEnabled { autoEnablePending = false; enableInput() }
+            if autoEnablePending, testMode || !ownerPausedControl, !controlEnabled { autoEnablePending = false; enableInput() }
             return
         }
-        if message.kind == "stop" { revoke("Input stopped from Vision Pro.", ownerPause: false, peerPause: true); return }
+        if message.kind == "stop" {
+            let requestID = peerSupportsStopAcknowledgements ? message.stopRequestID : nil
+            revoke("Input stopped from Vision Pro.", ownerPause: false, peerPause: true, stopRequestID: requestID)
+            return
+        }
         if message.kind == "requestControl" {
             guard reconnectControlAllowed, !ownerPausedControl else {
-                publishStatus(HeadsetNotice.controlRefused(remote: true, allowed: reconnectControlAllowed))
+                publishStatus(testMode ? "Choose Enable Test Input on this Mac to count gestures."
+                                       : HeadsetNotice.controlRefused(remote: true, allowed: reconnectControlAllowed))
                 return
             }
             enableInput(); return
@@ -542,86 +907,151 @@ final class CompanionModel: ObservableObject {
             channel?.send(DeskMessage(kind: "keyboardResult", keyboardRequestID: request, keyboardResult: result))
         }
         guard message.kind == "input" else { return }
+        guard message.action != "primaryClick" || peerSupportsAtomicClicks else { return }
         guard message.keyboardRequestID == nil || peerSupportsKeyboardAcknowledgements else { return }
+        if message.action == "key", let key = message.text, DeskMessage.systemKeys.contains(key),
+           !peerSupportsSystemShortcutKeys {
+            keyboardReply("rejected"); return
+        }
         guard controlEnabled else { keyboardReply("rejected"); return }
         let now = ProcessInfo.processInfo.systemUptime
         guard (now - lastHeartbeat) < 1.5 else { keyboardReply("rejected"); releaseForStaleHeartbeat(); return }
         if (now - rateStart) >= 1 { rateStart = now; rateCount = 0 }
         rateCount += 1
         if rateCount > 240, message.action != "leftUp" { keyboardReply("busy"); return }
-        guard let id = message.displayID, displays.contains(where: { $0.id == id }), CGDisplayIsOnline(id) != 0 else {
+        guard let id = message.displayID else {
             keyboardReply("rejected")
-            revoke("Input exceeded its limits or targeted a disconnected display."); return
+            revoke("Input targeted an unknown display."); return
         }
-        if !testMode, !input.hasPermission { keyboardReply("rejected"); revoke("Accessibility permission was removed."); return }
+        let isShared = displays.contains(where: { $0.id == id })
+        guard isShared, InputOutput.isOnlineDisplay(id) else {
+            keyboardReply("rejected")
+            revoke(isShared ? "The targeted display went offline. Input released."
+                            : "Input targeted an unshared display. Re-enable locally after checking the client.",
+                   ownerPause: !isShared)
+            return
+        }
+        if !testMode, !refreshControlPermission() { keyboardReply("rejected"); return }
         if let request = message.keyboardRequestID, let id = UUID(uuidString: request),
            let receipt = keyboardReceipts[id] {
             keyboardReply(receipt); return
         }
         guard requireAvailableHostSession() else { keyboardReply("rejected"); return }
+        if displayDemand.acceptedInput(on: id, at: now) { updateCaptureRates() }
         inputCount += 1; lastInput = "\(message.action ?? "Input") · display \(id)"
         if testMode { keyboardReply("rejected") }
-        else { keyboardReply(input.apply(message).rawValue) }
+        else {
+            let result = input.apply(message)
+            keyboardReply(result.rawValue)
+            if result == .posted, peerSupportsKeyboardFocus,
+               message.action == "leftUp" || message.action == "primaryClick" || message.action == "doubleClick",
+               let display = displays.first(where: { $0.id == id }),
+               let x = message.x, let y = message.y, let point = display.point(x: x, y: y) {
+                keyboardFocusMonitor.selected(display, at: point)
+            }
+        }
     }
 
-    private func sendDockApps() {
-        guard peerSupportsDockLauncher, let channel else { return }
-        let now = uptime()
-        if now - lastAppCatalog >= 1 {
-            lastAppCatalog = now
-            advertisedDockApps = dockAppLauncher.catalog()
+    private func canSyncClipboard() -> Bool {
+        allowClipboard && connected && controlEnabled && !testMode && peerSupportsClipboardSync
+            && (ProcessInfo.processInfo.systemUptime - lastHeartbeat) < 1.5
+            && refreshControlPermission()
+            && requireAvailableHostSession()
+    }
+
+    private func sendClipboard(_ message: DeskMessage) {
+        guard canSyncClipboard(), channel != nil else { return }
+        let text = readClipboard() ?? ""
+        guard text.utf8.count <= DeskMessage.maximumClipboardBytes else {
+            publishStatus(DeskMessage.clipboardTooLargeStatus)
+            return
         }
+        channel?.send(DeskMessage(kind: "clipboard", clipboardText: text, clipboardRequestID: message.clipboardRequestID))
+    }
+
+    private func receiveClipboard(_ message: DeskMessage) {
+        guard canSyncClipboard(), let text = message.clipboardText else { return }
+        writeClipboard(text)
+    }
+
+    @discardableResult
+    private func sendDockApps() -> Bool {
+        guard peerSupportsDockLauncher, let channel, requireAvailableHostSession() else { return false }
+        let now = uptime()
+        let refreshed = now - lastAppCatalog >= 1
+        let apps = refreshed ? dockAppLauncher.catalog() : advertisedDockApps
+        guard channel.send(DeskMessage(kind: "apps", dockApps: apps, appPlacement: true)) else { return false }
+        if refreshed {
+            lastAppCatalog = now
+            advertisedDockApps = apps
+            Task { [weak self, dockAppLauncher] in
+                if await dockAppLauncher.loadMissingIcons() { self?.sendLoadedDockIcons() }
+            }
+        }
+        return true
+    }
+
+    /// The headset replaces its list, so the names already on screen simply gain their icons.
+    private func sendLoadedDockIcons() {
+        guard peerSupportsDockLauncher, let channel, !advertisedDockApps.isEmpty,
+              requireAvailableHostSession(suspendActive: false) else { return }
+        advertisedDockApps = dockAppLauncher.withLoadedIcons(advertisedDockApps)
         channel.send(DeskMessage(kind: "apps", dockApps: advertisedDockApps, appPlacement: true))
     }
 
     private func launchDockApp(_ message: DeskMessage) {
         guard peerSupportsDockLauncher, let connection = channel,
               let id = message.appID, let requestID = message.appRequestID else { return }
-        func reply(_ succeeded: Bool, _ status: String) {
-            connection.send(DeskMessage(kind: "appLaunchResult", status: status,
+        func reply(to destination: DeskConnection, _ succeeded: Bool, _ status: String) {
+            destination.send(DeskMessage(kind: "appLaunchResult", status: status,
                 appID: id, appRequestID: requestID, appLaunchSucceeded: succeeded))
         }
         let target: DisplayInfo?
         if let displayID = message.displayID {
-            guard let display = displays.first(where: { $0.id == displayID }), CGDisplayIsOnline(displayID) != 0 else {
-                reply(false, "The selected Mac screen is no longer shared. Choose another screen."); return
+            guard let display = displays.first(where: { $0.id == displayID }), InputOutput.isOnlineDisplay(displayID) else {
+                reply(to: connection, false, "The selected Mac screen is no longer shared. Choose another screen."); return
             }
             target = display
         } else { target = nil }
         let now = ProcessInfo.processInfo.systemUptime
         guard connected, controlEnabled, !testMode, now - lastHeartbeat < 1.5, input.hasPermission else {
-            reply(false, "Enable Mac control before opening apps."); return
+            reply(to: connection, false, "Enable Mac control before opening apps."); return
         }
         guard !appLaunchInFlight, now - lastAppLaunch >= 1 else {
-            reply(false, "An app is already opening. Try again in a moment."); return
+            reply(to: connection, false, "An app is already opening. Try again in a moment."); return
         }
-        guard requireAvailableHostSession() else { reply(false, Self.pausedUntilUnlockedStatus); return }
-        lastAppLaunch = now; appLaunchInFlight = true
+        guard requireAvailableHostSession() else { reply(to: connection, false, Self.pausedUntilUnlockedStatus); return }
+        lastAppLaunch = now
         let token = generation
         let launchToken = UUID()
         appLaunchToken = launchToken
+        appLaunchTimeoutTask?.cancel(); appLaunchTimeoutTask = nil
         dockAppLauncher.launch(id: id, target: target, canRoute: { [weak self, weak connection] in
             guard let self, let connection, self.channel === connection, self.generation == token,
-                  self.connected, self.controlEnabled, !self.testMode,
+                  self.appLaunchToken == launchToken, self.connected, self.controlEnabled, !self.testMode,
                   ProcessInfo.processInfo.systemUptime - self.lastHeartbeat < 1.5, self.input.hasPermission,
                   self.requireAvailableHostSession() else { return false }
-            return target.map { self.displays.contains($0) && CGDisplayIsOnline($0.id) != 0 } ?? true
+            return target.map { self.displays.contains($0) && InputOutput.isOnlineDisplay($0.id) } ?? true
         }) { [weak self, weak connection] outcome in
             guard let self, self.generation == token, self.appLaunchToken == launchToken, let connection, self.channel === connection else { return }
-            self.appLaunchInFlight = false; self.appLaunchToken = nil
+            self.appLaunchToken = nil
+            self.appLaunchTimeoutTask?.cancel(); self.appLaunchTimeoutTask = nil
             let status: String
             if !outcome.opened { status = "Could not open this app. Refresh Mac apps and try again." }
             else if outcome.placed == true { status = "App opened on the selected Mac screen." }
             else if outcome.placed == false { status = "App opened, but its window could not be moved to the selected screen. It may have no movable window." }
             else { status = "App opened on your Mac." }
-            reply(outcome.succeeded, status)
+            reply(to: connection, outcome.succeeded, status)
         }
-        Task { @MainActor [weak self, weak connection] in
-            try? await Task.sleep(nanoseconds: 15_000_000_000)
-            guard let self, self.generation == token, self.appLaunchToken == launchToken,
+        guard appLaunchToken == launchToken else { return }
+        appLaunchTimeoutTask = Task { @MainActor [weak self, weak connection] in
+            // Report before the client's ten-second wait expires.
+            try? await Task.sleep(nanoseconds: 9_000_000_000)
+            guard !Task.isCancelled, let self, self.generation == token, self.appLaunchToken == launchToken,
                   let connection, self.channel === connection else { return }
-            self.appLaunchInFlight = false; self.appLaunchToken = nil
-            reply(false, "The app took too long to open. Refresh Mac apps and try again.")
+            self.appLaunchToken = nil
+            self.appLaunchTimeoutTask = nil
+            reply(to: connection, false, "The app took too long to respond. Check your Mac before trying again.")
         }
     }
 
@@ -634,8 +1064,11 @@ final class CompanionModel: ObservableObject {
     /// someone came to the Mac. Consent is unchanged: an owner or headset Stop still holds, and
     /// re-arming requires a grant this connection already had.
     private func releaseForStaleHeartbeat() {
+        let wasTesting = testMode && controlEnabled
         revoke("Headset stopped responding. Input released.", ownerPause: false)
-        autoEnablePending = sessionRequestedControl && !ownerPausedControl && !peerPausedControl
+        // A test may resume on this same link after a short stall. Stop,
+        // reconnect and either mode change all clear that pending grant.
+        autoEnablePending = wasTesting || (sessionRequestedControl && !ownerPausedControl && !peerPausedControl)
     }
 
     // MARK: Hooks for remote access
@@ -655,7 +1088,7 @@ final class CompanionModel: ObservableObject {
         ownerPausedControl = false
         persistControlPauses()
         sessionRequestedControl = true
-        autoEnablePending = connected && !controlEnabled && !peerPausedControl
+        autoEnablePending = !testMode && connected && !controlEnabled && !peerPausedControl
     }
 
     /// The owner withdrew remote control. It ends now, and neither the headset nor a heartbeat can
@@ -675,6 +1108,7 @@ final class CompanionModel: ObservableObject {
     /// it. Nothing logs it: the key exists only in `pairingKey`.
     func revealPairingKey(_ key: PairingKey, for seconds: TimeInterval) {
         keyHideTask?.cancel()
+        dropCachedScreenContent()
         pairingKey = key.displayValue
         pairingKeyHidesAt = Date().addingTimeInterval(seconds)
         keyHideTask = Task { @MainActor [weak self] in
@@ -686,25 +1120,23 @@ final class CompanionModel: ObservableObject {
 
     func hidePairingKey() {
         keyHideTask?.cancel(); keyHideTask = nil
-        if !pairingKey.isEmpty { pairingKey = "" }
+        if !pairingKey.isEmpty {
+            pairingKey = ""
+            dropCachedScreenContent()
+        }
         if pairingKeyHidesAt != nil { pairingKeyHidesAt = nil }
     }
 
-    /// Drops cached screen images and thumbnails before a key goes on screen.
-    func dropCachedScreenContent() { previews = [:]; latestFrames = [:]; stalePreviews = [] }
+    /// Drops cached screen images before a key goes on screen.
+    func dropCachedScreenContent() { latestFrames = [:] }
 
-    /// Handles one image from a capture: caches it for the next attach, sends it to a headset
-    /// that is watching images, and marks the thumbnail for the next watchdog refresh. An idle
-    /// repeat of the same image is still sent — it keeps the headset's freshness window open —
-    /// but it does not redraw a thumbnail that would look exactly the same.
+    /// Keeps the newest JPEG for reconnect and sends it to a headset watching images.
+    /// Idle repeats still count as capture activity and refresh the headset's display.
     func deliverImage(_ jpeg: Data, displayID id: UInt32) {
         guard requireAvailableHostSession() else { return }
-        if latestFrames[id] != jpeg {
-            latestFrames[id] = jpeg
-            stalePreviews.insert(id)
-        }
+        if pairingKey.isEmpty { latestFrames[id] = jpeg }
         imageDelivered.send(id)
-        guard !peerUsesVideo, let channel else { return }
+        guard !peerUsesVideo, pairingKey.isEmpty, let channel else { return }
         if channel.send(DeskMessage(kind: "frame", displayID: id, jpeg: jpeg)) { framesSent += 1 }
         else { framesDropped += 1 }
     }
@@ -722,12 +1154,15 @@ final class CompanionModel: ObservableObject {
         for (id, frame) in frames {
             guard requireAvailableHostSession(), let channel else { return }
             guard videoSendRecovery.allows(id: id, isKeyframe: frame.isKeyframe) else {
-                framesDropped += 1; continue
+                // The replacement keyframe can be refused too. Keep asking; the limiter paces it.
+                framesDropped += 1; requestKeyframe(displayID: id); continue
             }
             let sent = channel.send(DeskMessage(kind: "video", displayID: id, video: frame))
             videoSendRecovery.record(id: id, isKeyframe: frame.isKeyframe, sent: sent)
-            if sent { framesSent += 1 }
-            else { framesDropped += 1; requestKeyframe(displayID: id) }
+            if sent {
+                framesSent += 1
+                if peerSupportsFrameFeedback { captures.first { $0.id == id }?.sent(frame.sequence) }
+            } else { framesDropped += 1; requestKeyframe(displayID: id) }
         }
     }
 
@@ -741,14 +1176,14 @@ final class CompanionModel: ObservableObject {
     /// requires every capture to report `isEncodingVideo`, and the failed one no longer does.
     func degradeToImageUpdates(_ reason: String) {
         guard peerUsesVideo || sharing || busy else { return }
-        videoFallbackReason = reason
+        if busy { videoUnavailableGeneration = generation; videoUnavailableReason = reason }
         peerUsesVideo = false
         lastKeyframeRequest = [:]
         // Image delivery is global, so the switch has to be too. A capture left encoding still
         // treats its JPEG as a background preview and emits it twice a second, which would show
         // as half-second lag on the three healthy displays while the failed one ran at full
         // rate. Latching every capture off also stops paying for encoders nothing consumes.
-        (captures + preparingCaptures).forEach { $0.disableVideo() }
+        captures.forEach { $0.disableVideo() }
         // Re-send the cached image immediately so the display is not left on its last video
         // frame until the next capture callback happens to arrive.
         let cachedFrames = latestFrames
@@ -763,6 +1198,7 @@ final class CompanionModel: ObservableObject {
     deinit {
         timer?.invalidate()
         resumeTask?.cancel(); keyHideTask?.cancel()
+        appLaunchTimeoutTask?.cancel()
         keepAwake.release()
     }
 
@@ -777,16 +1213,6 @@ final class CompanionModel: ObservableObject {
         return true
     }
 
-    /// Publishes every changed thumbnail in one update. Returns whether anything was published.
-    private func refreshPreviews() -> Bool {
-        guard !stalePreviews.isEmpty else { return false }
-        var updated = previews
-        for id in stalePreviews { updated[id] = latestFrames[id].flatMap(NSImage.init(data:)) }
-        stalePreviews.removeAll()
-        previews = updated
-        return true
-    }
-
     /// Starts the recovery schedule over once a session has stayed up, then runs the self-heal
     /// backstop. Both read the injected uptime.
     private func maintainUnattendedHosting(at now: TimeInterval) {
@@ -794,18 +1220,38 @@ final class CompanionModel: ObservableObject {
         selfHealRemoteHosting(now: now)
     }
 
+    /// A still screen produces no more frames to repeat a refused request, so ask from the clock.
+    func retryMissingKeyframes() {
+        guard peerUsesVideo, channel != nil else { return }
+        for id in videoSendRecovery.waiting { requestKeyframe(displayID: id) }
+    }
+
+    func pixelWidths(of displays: [DisplayInfo]) -> [UInt32: Int] {
+        Dictionary(displays.map { ($0.id, backingPixelWidth($0)) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// Why the chosen refresh rate has no effect right now, or nil when it applies.
+    var refreshRateLimit: String? {
+        if remoteConfiguration.enabled { return "Private VPN connections use up to 30 Hz." }
+        if displayQuality == .efficient { return "Efficient picture quality uses up to 60 Hz for one screen and 30 Hz for several." }
+        return nil
+    }
+
     private func watchdog() {
-        let refreshedPreviews = refreshPreviews()
-        // A thumbnail refresh already redraws the counters beside it.
-        if statisticsDirty { statisticsDirty = false; if !refreshedPreviews { objectWillChange.send() } }
+        if statisticsDirty { statisticsDirty = false; objectWillChange.send() }
         maintainUnattendedHosting(at: uptime())
         let now = ProcessInfo.processInfo.systemUptime
+        if displayDemand.expire(at: now) { updateCaptureRates() }
+        retryMissingKeyframes()
         // Keep prompt revocation checks while controlling, but do not query TCC at 4Hz idle.
         if controlEnabled || now - lastIdlePermissionProbe >= 2 {
             refreshControlPermission()
             lastIdlePermissionProbe = now
         }
         guard controlEnabled else { return }
+        if peerSupportsKeyboardFocus, connected, !testMode, now - lastHeartbeat < 1.5 {
+            keyboardFocusMonitor.tick()
+        }
         if (now - lastHeartbeat) >= 1.5 {
             releaseForStaleHeartbeat()
         }

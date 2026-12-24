@@ -1,15 +1,16 @@
 # Documentation image sources
 
-These visuals document the audited 0.2.1 interface. They are licensed with the project.
+The Vision Pro captures show the 0.7 interface. The Mac capture predates 0.7 and shows the
+same sharing controls. All images are licensed with the project.
 
 | File | Origin | What it represents |
 | --- | --- | --- |
 | `visiondesk-hero.png` | Built-in image generation tool | Conceptual workspace illustration, not a screenshot |
 | `how-it-works.svg` | Editable vector diagram | Share existing displays, pair, then open windows |
 | `mac-companion.png` | Production SwiftUI rendering with sample state | Mac sharing controls and display selection |
-| `vision-pairing.jpg` | App running in visionOS Simulator | Pairing interface with neutral sample state |
-| `vision-workspace.jpg` | App running in visionOS Simulator | Four-display overview with synthetic content |
-| `vision-controls.jpg` | App running in visionOS Simulator | Single display window with pointer and keyboard controls |
+| `vision-pairing.jpg` | App running in visionOS Simulator | Connect by Address with a loopback sample address |
+| `vision-workspace.jpg` | App running in visionOS Simulator | Overview with two synthetic displays |
+| `vision-controls.jpg` | App running in visionOS Simulator | Two display windows arranged around the overview |
 
 Capture fixtures use neutral names and content. No real pairing keys, saved connection
 details, personal desktop images, or device identifiers belong in documentation assets.

@@ -6,6 +6,96 @@ import XCTest
 /// Exercises four real protocol streams and source-bound input through the production client.
 @MainActor
 final class FourDisplayTests: XCTestCase {
+    /// Real receive callbacks, decoder receipts and input placement run together.
+    /// No hardware hand or desktop input is involved. Only ordering, positions
+    /// and counts are pass criteria, since wall-clock timing depends on the host.
+    func testContactsRemainAccurateWhileFourH264StreamsDecode() async throws {
+        let session = try await Loopback.discoveredSession()
+        defer { session.close() }
+        let model = session.model, peer = session.mac
+        let ids: [UInt32] = [1, 2, 3, 4]
+        let displays = ids.map { id in
+            DisplayInfo(id: id, name: "Video \(id)", width: 640, height: 640,
+                        originX: Double(id - 1) * 640, originY: 0, pointWidth: 640, pointHeight: 640)
+        }
+        XCTAssertTrue(peer.publish(displays: displays))
+        XCTAssertTrue(peer.send(DeskMessage(kind: "capabilities", videoCodec: DeskMessage.supportedVideoCodec,
+                                           frameFeedback: true, atomicClicks: true)))
+        XCTAssertTrue(peer.publishStatus("Control enabled", controlEnabled: true))
+        try await Loopback.waitUntil { model.displays.count == 4 && model.isMacControlEnabled && model.pointer.supportsAtomicClicks }
+        let units = H264Fixture.frames
+        let key = try XCTUnwrap(units.first)
+        for id in ids { XCTAssertTrue(peer.sendVideo(key, displayID: id)) }
+        try await Loopback.waitUntil {
+            ids.allSatisfy { model.canControl(displayID: $0) } &&
+            peer.received.filter { $0.kind == "frameReceipt" }.count == ids.count
+        }
+
+        let surfaces = ids.map { _ in ScreenContacts<Int>() }
+        let size = CGSize(width: 800, height: 640)
+        var expected: [(UInt32, String, CGPoint)] = []
+        var starts: [TimeInterval] = [], arrivals: [TimeInterval] = []
+        peer.onInputArrival = { arrivals.append(ProcessInfo.processInfo.systemUptime) }
+        defer { peer.onInputArrival = nil }
+        for frame in 1...60 {
+            var unit = units[frame % units.count]
+            unit.sequence = UInt64(frame)
+            for id in ids { XCTAssertTrue(peer.sendVideo(unit, displayID: id)) }
+            // Two different screen contacts while fresh video travels the opposite way.
+            for sample in 0..<2 {
+                let serial = (frame - 1) * 2 + sample
+                let index = serial % ids.count, id = ids[index]
+                let stream = try XCTUnwrap(model.display(id: id))
+                let point = CGPoint(x: serial.isMultiple(of: 3) ? 240 : 560,
+                                    y: serial.isMultiple(of: 5) ? 480 : 160)
+                let at = Double(serial)
+                let secondary = serial.isMultiple(of: 7)
+                let contacts = surfaces[index]
+                let active = contacts.accept(id: serial, phase: .active, location: point, at: at,
+                    mode: .direct, generation: stream.inputGeneration, eligible: model.canControl(displayID: id))
+                XCTAssertEqual(active, .aim(point))
+                starts.append(ProcessInfo.processInfo.systemUptime)
+                let event = contacts.accept(id: serial, phase: .ended,
+                    location: CGPoint(x: point.x + 3, y: point.y - 2), at: at + (secondary ? 0.8 : 0.06),
+                    mode: .direct, generation: stream.inputGeneration, eligible: model.canControl(displayID: id))
+                switch event {
+                case .tap(let aim):
+                    let target = try XCTUnwrap(DisplayGeometry.normalized(aim, in: size, image: stream.imageSize))
+                    model.directTapClick(displayID: id, at: target)
+                case .secondary(let aim):
+                    let target = try XCTUnwrap(DisplayGeometry.normalized(aim, in: size, image: stream.imageSize))
+                    model.directSecondaryClick(displayID: id, at: target)
+                default:
+                    return XCTFail("A valid release was lost during live video.")
+                }
+                XCTAssertNil(contacts.finishCollection())
+                // Independent expectation including the 80 point pillarbox on each side.
+                expected.append((id, secondary ? "rightClick" : "primaryClick",
+                                 CGPoint(x: (point.x - 80) / 640, y: point.y / 640)))
+            }
+            try await Loopback.waitUntil {
+                arrivals.count >= frame * 2 &&
+                peer.received.filter { $0.kind == "frameReceipt" }.count >= (frame + 1) * ids.count
+            }
+        }
+        let inputs = peer.received.filter { $0.kind == "input" }
+        XCTAssertEqual(inputs.count, expected.count)
+        XCTAssertEqual(arrivals.count, starts.count)
+        for (actual, target) in zip(inputs, expected) {
+            XCTAssertEqual(actual.displayID, target.0)
+            XCTAssertEqual(actual.action, target.1)
+            XCTAssertEqual(actual.x, Double(target.2.x))
+            XCTAssertEqual(actual.y, Double(target.2.y))
+        }
+        for id in ids {
+            let sequences = peer.received.filter { $0.kind == "frameReceipt" && $0.displayID == id }.compactMap(\.decodedSequence)
+            XCTAssertEqual(sequences, (0...60).map(UInt64.init))
+        }
+        let times = zip(starts, arrivals).map { ($1 - $0) * 1_000 }.sorted()
+        guard times.count == 120 else { return XCTFail("Incomplete contact sample") }
+        print("CONTACT_VIDEO samples=\(times.count) receipts=244 medianMS=\(times[59]) p95MS=\(times[113])")
+    }
+
     func testFourDistinctFramesRouteInputAndRemovalPreservesRemainingStreams() async throws {
         let session = try await Loopback.discoveredSession()
         defer { session.close() }

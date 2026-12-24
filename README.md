@@ -6,6 +6,7 @@
   <strong>Up to four Mac displays. A movable Vision Pro window for each one.</strong><br>
   <a href="https://github.com/bhino50/VisionDesk/releases">Download the preview</a> ·
   <a href="docs/INSTALL.md">Install &amp; connect</a> ·
+  <a href="docs/CONTROLS.md">Controls &amp; features</a> ·
   <a href="docs/VISUAL_GUIDE.md">Visual walkthrough</a> ·
   <a href="LICENSE">MIT licensed</a>
 </p>
@@ -13,6 +14,18 @@
 **Preview installation:** the Mac download is ad-hoc signed and unnotarized. The Vision Pro download is unsigned and requires your own Xcode signing and provisioning; it is not a one-click headset installer. Start with [Install & connect](docs/INSTALL.md).
 
 VisionDesk shows attached Mac displays and optional extra desktops in separate Apple Vision Pro windows. The Mac companion captures up to four displays, streams hardware H.264 video when available, and accepts optional pointer and keyboard input from the paired headset.
+
+## What it does
+
+- **A window per display.** Open one screen or all of them, resize with **Small** to **Cinema** presets, dim your surroundings, or hide most controls.
+- **Hands, trackpad, or keyboard.** Pinch to click, pinch and move to scroll, hold then move to drag. Hardware keyboards and pointers paired with the headset work too.
+- **Saved workspaces.** Keep up to 12 named layouts per Mac, star a default, and restore it when you connect.
+- **Extra desktops** *(experimental)*. Add up to three virtual screens from 1080p to 4K Retina, including ultrawide and portrait, without extra monitors.
+- **Up to 120 Hz on a local network.** Choose picture quality and maximum refresh rate while sharing. A live performance display shows decoded frame rate and decode time.
+- **Private remote access.** Reach your own Mac over an existing VPN such as Tailscale or WireGuard. There is no VisionDesk relay or account.
+- **Clipboard on request.** Off until you allow it on the Mac, then copies text only when you ask.
+
+See [Controls & features](docs/CONTROLS.md) for how to use each one.
 
 *The cover illustrates the workflow. The app captures below show the real interface with sample state.*
 
@@ -37,21 +50,21 @@ Choose which Mac displays to share, start sharing, and reveal the pairing key wh
 
 ![VisionDesk pairing interface on visionOS](docs/images/vision-pairing.jpg)
 
-Choose a nearby Mac and enter its pairing key. A successfully paired Mac can be saved for the next session.
+Choose a nearby Mac, or connect by address over a private VPN, and enter the pairing key shown on the Mac. A successfully paired Mac can be saved for the next session.
 
 ### Choose a screen and open its window
 
-![VisionDesk connected overview with four sample display previews](docs/images/vision-workspace.jpg)
+![VisionDesk connected overview with two sample display previews](docs/images/vision-workspace.jpg)
 
 Each preview opens a separate display window. **Open All** opens all shared screens, while control and connection details remain in the overview.
 
 ### Work inside a display
 
-![A VisionDesk display window with pointer and keyboard controls](docs/images/vision-controls.jpg)
+![Two VisionDesk display windows arranged on either side of the overview](docs/images/vision-controls.jpg)
 
-Use **Point & Click** to tap a target directly or pinch and move to drag. **Trackpad** keeps clicks at the cursor, and **Scroll** pans a page. The Mouse menu offers secondary click actions; Keyboard opens typing controls. Mac control must be enabled. The screen content here is a synthetic documentation sample.
+In **Point & Click**, pinch and release to click, pinch and move to scroll, or hold for about a quarter of a second and then move to drag. **Trackpad** moves the pointer with relative strokes. The Mouse menu offers left, right, and double clicks; Keyboard opens typing controls. Mac control must be enabled. The screen content here is a synthetic documentation sample.
 
-*These captures document the earlier preview layout; current controls include the Point & Click mode and a consolidated Mouse menu. Mac capture: production SwiftUI view rendered with a documentation fixture. Vision Pro captures: production views running in the visionOS Simulator with synthetic display content. These show the interface rather than a physical-headset session. [Capture details](docs/VISUAL_GUIDE.md#about-these-pictures).*
+*Mac capture: production SwiftUI view rendered with a documentation fixture. Vision Pro captures: production views running in the visionOS Simulator with synthetic display content. These show the interface rather than a physical-headset session. [Capture details](docs/VISUAL_GUIDE.md#about-these-pictures).*
 
 ## Connect
 
@@ -93,7 +106,7 @@ The Mac command prepares an ad-hoc development app without launching it. The hea
 helper opens an isolated local Xcode project, where you choose your own signing team
 and app identifier. Keep signing credentials and configuration local. See
 [BUILD.md](BUILD.md) for test suites and [CONTRIBUTING.md](CONTRIBUTING.md) for review
-expectations. Repository access is required while this preview remains private.
+expectations.
 
 ### Using with Codex
 
@@ -104,7 +117,7 @@ An automated test result should always identify its platform and test scope.
 ## Troubleshooting
 
 - **Mac not listed:** open the companion, start sharing, allow Local Network access, and check that both devices can communicate. Guest Wi-Fi and client isolation can block discovery. A saved Mac may need pairing again after its Bonjour name changes.
-- **Missing or unexpected screens:** open **Displays** in the companion and select up to four screens. To create additional desktops without monitors, stop sharing and choose **Add Desktop** in **Extra desktops**. You can create up to three 1920 × 1080 desktops, then select any four attached or extra screens to share. Extra desktops last only while the Mac companion runs. This optional backend uses an undocumented macOS interface and may be unavailable after an OS change; attached-display sharing remains available.
+- **Missing or unexpected screens:** open **Displays** in the companion and select up to four screens. To create additional desktops without monitors, stop sharing and choose **Add Desktop** in **Extra desktops**. Choose a size and create up to three desktops, then select any four attached or extra screens to share. Extra desktops last only while the Mac companion runs. This optional backend uses an undocumented macOS interface and may be unavailable after an OS change; attached-display sharing remains available.
 - **Blank picture:** grant Screen Recording on the Mac, follow any macOS prompt to quit and reopen the app, and keep the Mac logged in, awake, and unlocked.
 - **Picture works but input does not:** grant Accessibility, enable Mac control, and use **Request Control** on the headset when available. Focus the intended Mac application before typing.
 - **Keyboard says it is still sending:** allow queued input to finish, then choose **Send remaining text** to retry text still visible in the keyboard field. Reopening the keyboard on the same display preserves this unsent text. Changing screens or losing control clears it to prevent typing into the wrong destination.
@@ -112,7 +125,7 @@ An automated test result should always identify its platform and test scope.
 
 ## Privacy and security
 
-Screen content and control commands travel over an authenticated encrypted connection between the paired devices. Mac control is optional. The app has no analytics uploader, account service, screen recording archive, clipboard synchronization, or cloud relay.
+Screen content and control commands travel over an authenticated encrypted connection between the paired devices. Mac control is optional. The app has no analytics uploader, account service, screen recording archive, or cloud relay. Clipboard copying is off by default, handles text only, and runs only when you choose it.
 
 See [PRIVACY.md](PRIVACY.md) for the data boundaries, pairing behavior, and release inspection process. Mac input behavior includes attribution to the MIT-licensed Enigo component; see [third-party attribution](docs/third-party/README.md).
 

@@ -8,11 +8,15 @@ public enum DeskServerError: Error, Equatable, Sendable, LocalizedError {
     /// Port 0 asks the system for any free port, which a remote device cannot
     /// guess. Pass `nil` when that is what the caller actually wants.
     case invalidPort
+    /// `bindHost` was empty, malformed, a wildcard (`0.0.0.0`, `::`), or not an IP literal.
+    case invalidBindHost
 
     public var errorDescription: String? {
         switch self {
         case .invalidPort:
             return "Port 0 is not a usable listening port. Leave the port blank to pick one automatically, or enter a port between 1 and 65535."
+        case .invalidBindHost:
+            return "That listening address is not a valid IP address on this Mac. Enter a specific IPv4 or IPv6 address, or leave it blank for the local network."
         }
     }
 }
@@ -26,10 +30,10 @@ public final class DeskServer {
     public private(set) var port: UInt16?
 
     private var listener: NWListener?
+    private let listenerCancel = CancelSlot()
     private var generation: UInt64 = 0
     private var pending: [ObjectIdentifier: DeskConnection] = [:]
     private var pendingOrder: [(id: ObjectIdentifier, admitted: TimeInterval)] = []
-    private let minimumHandshakeResidency: TimeInterval = 1
     private var activeConnection: DeskConnection?
     /// Whether the current listener outlives an authenticated session.
     private var allowsReconnect = false
@@ -56,6 +60,8 @@ public final class DeskServer {
         self.idleTimeout = idleTimeout
     }
 
+    deinit { listenerCancel.cancel() }
+
     /// Starts accepting one authenticated Vision Pro session.
     ///
     /// - Parameters:
@@ -76,7 +82,7 @@ public final class DeskServer {
     /// scope here: this listener binds a local port and nothing else. It opens no
     /// relay, forwards no port, and changes no VPN configuration.
     public func start(key: PairingKey, name: String, port: UInt16? = nil, allowReconnect: Bool = false, bindHost: String? = nil) throws {
-        try start(key: key, serviceName: bindHost == nil ? serviceName(name) : nil, port: port, loopbackOnly: false, allowReconnect: allowReconnect, bindHost: bindHost)
+        try start(key: key, serviceName: bindHost == nil ? Self.serviceName(name) : nil, port: port, loopbackOnly: false, allowReconnect: allowReconnect, bindHost: bindHost)
     }
 
     /// Isolated diagnostics use the same authentication without exposing a LAN service.
@@ -87,10 +93,17 @@ public final class DeskServer {
         try start(key: key, serviceName: nil, port: nil, loopbackOnly: true, allowReconnect: allowReconnect)
     }
 
-    private func start(key: PairingKey, serviceName: String?, port requestedPort: UInt16?, loopbackOnly: Bool, allowReconnect: Bool, bindHost: String? = nil) throws {
+    private func start(key: PairingKey, serviceName: String?, port requestedPort: UInt16?, loopbackOnly: Bool, allowReconnect: Bool, bindHost bindHostInput: String? = nil) throws {
         // Validated before tear-down so a rejected argument leaves any running
         // session exactly as it was.
         if let requestedPort, requestedPort == 0 { throw DeskServerError.invalidPort }
+        let bindHost: String?
+        if let requestedHost = bindHostInput {
+            guard let canonical = Self.canonicalBindHost(requestedHost) else { throw DeskServerError.invalidBindHost }
+            bindHost = canonical
+        } else {
+            bindHost = nil
+        }
         let generation = tearDown()
         guard generation == self.generation else { throw CancellationError() }
         let parameters = SecureParameters.make(key: key)
@@ -145,14 +158,14 @@ public final class DeskServer {
                     connection.cancel()
                     return
                 }
-                // A stalled collection of different sources cannot monopolize all slots.
-                // Each admitted peer gets a protected TLS progress window; at capacity,
-                // rotate the oldest eligible handshake. This bounds cancellation churn
-                // without an arrival-rate gate that could also lock out a valid peer.
+                // New traffic cannot shorten an admitted peer's TLS deadline. At
+                // capacity, only reclaim an expired handshake whose timeout callback
+                // has not run yet; otherwise refuse the new arrival. The finite slot
+                // budget bounds work, but cannot guarantee admission during a flood.
                 self.pendingOrder.removeAll { self.pending[$0.id] == nil }
                 if self.pending.count >= self.maximumPendingHandshakes {
                     guard let oldest = self.pendingOrder.first,
-                          ProcessInfo.processInfo.systemUptime - oldest.admitted >= self.minimumHandshakeResidency,
+                          ProcessInfo.processInfo.systemUptime - oldest.admitted >= self.handshakeTimeout,
                           let evicted = self.pending.removeValue(forKey: oldest.id) else {
                         connection.cancel()
                         return
@@ -164,6 +177,7 @@ public final class DeskServer {
                 self.beginHandshake(connection, generation: generation)
             }
         }
+        listenerCancel.replace { listener.cancel() }
         listener.start(queue: .main)
     }
 
@@ -174,7 +188,9 @@ public final class DeskServer {
         let generation = tearDown()
         // The final status is delivered before the callbacks are released, so the
         // caller still sees why its server went quiet.
-        if generation == self.generation { onStatus?("Stopped.") }
+        guard generation == self.generation else { return }
+        onStatus?("Stopped.")
+        guard generation == self.generation else { return }
         onConnection = nil
         onStatus = nil
         onStopped = nil
@@ -248,6 +264,7 @@ public final class DeskServer {
     }
 
     private func stopListening() {
+        listenerCancel.replace(with: nil)
         listener?.stateUpdateHandler = nil
         listener?.newConnectionHandler = nil
         listener?.cancel()
@@ -255,11 +272,23 @@ public final class DeskServer {
         port = nil
     }
 
-    private func serviceName(_ name: String) -> String {
-        var name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if name.isEmpty { name = "VisionDesk Mac" }
-        while name.utf8.count > 63 { name.removeLast() }
-        return name
+    static func canonicalBindHost(_ host: String) -> String? {
+        guard let parsed = RemoteMacAddress(host: host) else { return nil }
+        let candidate = parsed.host
+        guard IPv4Address(candidate) != nil || IPv6Address(candidate) != nil else { return nil }
+        return candidate
+    }
+
+    static func serviceName(_ name: String) -> String {
+        // One composed character can itself exceed Bonjour's entire 63-byte limit.
+        // A zero-length service name would leave the headset without a savable route.
+        var label = ""
+        for character in name.trimmingCharacters(in: .whitespacesAndNewlines) {
+            guard label.utf8.count + character.utf8.count <= 63 else { break }
+            label.append(character)
+        }
+        label = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        return label.isEmpty ? "VisionDesk Mac" : label
     }
 }
 
@@ -291,10 +320,10 @@ struct HandshakeAdmission: Equatable {
         }
         guard limitsPerSource else { return true }
         guard let peerHost else { return false }
-        let canonicalPeer = RemoteMacAddress(host: peerHost)?.host ?? peerHost
+        let canonicalPeer = Self.sourceKey(peerHost)
         return !pendingHosts.contains { source in
             guard let source else { return false }
-            return (RemoteMacAddress(host: source)?.host ?? source) == canonicalPeer
+            return Self.sourceKey(source) == canonicalPeer
         }
     }
 
@@ -304,10 +333,21 @@ struct HandshakeAdmission: Equatable {
     }
 
     static func isLoopback(_ host: String) -> Bool {
-        let canonical = RemoteMacAddress(host: host)?.host ?? host.lowercased()
+        let canonical = sourceKey(host).lowercased()
         let octets = canonical.split(separator: ".", omittingEmptySubsequences: false)
         let ipv4Loopback = octets.count == 4 && octets.allSatisfy { UInt8($0) != nil } && octets[0] == "127"
         return ipv4Loopback || canonical == "::1" || canonical == "localhost"
+    }
+
+    private static func sourceKey(_ host: String) -> String {
+        let canonical = RemoteMacAddress(host: host)?.host ?? host
+        let mappedPrefix = "::ffff:"
+        guard canonical.hasPrefix(mappedPrefix) else { return canonical }
+        let embedded = String(canonical.dropFirst(mappedPrefix.count))
+        if let ipv4 = RemoteMacAddress(host: embedded)?.host, !ipv4.contains(":") {
+            return ipv4
+        }
+        return canonical
     }
 }
 

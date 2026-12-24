@@ -86,6 +86,35 @@ final class StopPersistenceTests: XCTestCase {
         assertNothingSecret(about: mac.key, in: suite)
     }
 
+    func testGestureTestingCannotClearARealStop() async throws {
+        let preferences = MemoryRememberedMacStore()
+        let model = Loopback.model(preferences: preferences)
+        let scene = UUID(), mac = MockMac()
+        defer { model.updateScene(scene, phase: nil); mac.stop() }
+        model.updateScene(scene, phase: .active)
+        try mac.start()
+        try await Loopback.waitUntil { mac.endpoint != nil }
+        let endpoint = try XCTUnwrap(mac.endpoint)
+        let route = try XCTUnwrap(MacRoute(endpoint))
+        model.connect(to: endpoint, key: mac.key, name: "Testing Mac")
+        try await Loopback.waitUntil(timeout: 15) { model.isLinked && mac.isConnected }
+        model.receive(DeskMessage(kind: "status", controlEnabled: true, testMode: false))
+        model.stopControl()
+        model.receive(DeskMessage(kind: "status", controlEnabled: true, testMode: true))
+        XCTAssertTrue(model.isStopPending)
+        XCTAssertFalse(model.canControl)
+        model.receive(DeskMessage(kind: "status", controlEnabled: false, testMode: true))
+        model.receive(DeskMessage(kind: "status", controlEnabled: true, testMode: true))
+        XCTAssertTrue(model.canControl)
+        XCTAssertEqual(preferences.loadStoppedRoutes(), [route])
+        model.receive(DeskMessage(kind: "status", status: "Switching to live mode", testMode: false))
+        XCTAssertFalse(model.canControl)
+        XCTAssertEqual(preferences.loadStoppedRoutes(), [route])
+        model.receive(DeskMessage(kind: "status", controlEnabled: true, testMode: false))
+        XCTAssertTrue(model.canControl)
+        XCTAssertEqual(preferences.loadStoppedRoutes(), [])
+    }
+
     func testOverflowStopIsReplayedButCanBeResumedWithinTheSession() async throws {
         let preferences = MemoryRememberedMacStore()
         preferences.saveStoppedRoutes(Set((1...65).map { .address("127.0.0.1:\($0)") }))
@@ -108,6 +137,29 @@ final class StopPersistenceTests: XCTestCase {
         try await Loopback.waitUntil { model.isMacControlEnabled }
         XCTAssertEqual(preferences.loadStoppedRoutes(), [PendingStopsCodec.overflowStop],
                        "A grant can resume this session without forgetting unknown older Stop intents.")
+    }
+
+    func testOverflowDuringLiveSessionSurvivesResumeWithoutRelaunch() async throws {
+        let preferences = MemoryRememberedMacStore()
+        preferences.saveStoppedRoutes(Set((1...PendingStopsCodec.maximumRoutes).map { .address("mac.local:\($0)") }))
+        XCTAssertEqual(preferences.loadStoppedRoutes().count, PendingStopsCodec.maximumRoutes)
+        let model = Loopback.model(preferences: preferences)
+        let mac = MockMac()
+        mac.emulatesConsent = true
+        let scene = UUID()
+        defer { model.updateScene(scene, phase: nil); mac.stop() }
+        model.updateScene(scene, phase: .active)
+        try mac.start(allowReconnect: true)
+        try await Loopback.waitUntil { mac.endpoint != nil }
+        model.connect(to: try XCTUnwrap(mac.endpoint), key: mac.key, name: "Overflow Mac")
+        try await Loopback.waitUntil(timeout: 15) { model.isLinked && model.isMacControlEnabled }
+        model.stopControl()
+        XCTAssertEqual(preferences.loadStoppedRoutes(), [PendingStopsCodec.overflowStop])
+        try await Loopback.waitUntil { mac.pausedByHeadset && model.canResumeControl }
+        model.resumeControl()
+        try await Loopback.waitUntil { model.isMacControlEnabled }
+        XCTAssertEqual(preferences.loadStoppedRoutes(), [PendingStopsCodec.overflowStop],
+                       "A grant during this session must preserve the same Stop policy as a relaunch.")
     }
 
     // MARK: Helpers

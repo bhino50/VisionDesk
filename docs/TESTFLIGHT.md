@@ -1,7 +1,7 @@
 # Vision Pro installation without Xcode
 
 TestFlight is the intended beta-distribution route for people who do not use Xcode.
-The source repository can stay private. **No VisionDesk TestFlight invitation is
+**No VisionDesk TestFlight invitation is
 available yet**: a verified organization publisher, signed distribution build,
 App Store Connect processing and external beta approval are still required.
 
@@ -61,9 +61,8 @@ After verifying the organization in Apple Developer and App Store Connect:
 6. Inspect the invitation and TestFlight app as an external tester. Confirm publisher
    identity, contact details, install, pairing and reconnect before sharing a link.
 
-Keep the GitHub repository private throughout. A beta invitation distributes the
-compiled app through Apple; it does not require publishing GitHub source or granting
-testers repository access. Do not claim installation is ready until a real approved
+A beta invitation distributes the compiled app through Apple, separately from this
+source repository. Do not claim installation is ready until a real approved
 build installs successfully through TestFlight.
 
 TestFlight is operated by Apple and can collect crash, usage and feedback information

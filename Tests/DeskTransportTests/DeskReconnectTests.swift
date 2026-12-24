@@ -14,9 +14,9 @@ import XCTest
 /// only way in, which the wrong-key case below asserts directly.
 @MainActor
 final class DeskReconnectTests: XCTestCase {
-    func testFullStalledHandshakeSlotsRotateAndAllowRememberedReconnect() async throws {
+    func testFullStalledHandshakeSlotsExpireAndAllowRememberedReconnect() async throws {
         let key = PairingKey.generate()
-        let server = DeskServer(handshakeTimeout: 8)
+        let server = DeskServer(handshakeTimeout: 0.4)
         var hosts: [DeskConnection] = []
         server.onConnection = { hosts.append($0) }
         try server.startLoopback(key: key, allowReconnect: true)
@@ -28,7 +28,7 @@ final class DeskReconnectTests: XCTestCase {
         defer { stalled.forEach { $0.cancel() } }
         stalled.forEach { $0.start(queue: .main) }
         try await waitUntil { server.pendingHandshakeCount == 4 }
-        try await Task.sleep(nanoseconds: 1_100_000_000)
+        try await waitUntil { server.pendingHandshakeCount == 0 }
         let valid = DeskConnection(endpoint: endpoint, key: key)
         defer { valid.cancel() }
         valid.start()
@@ -44,6 +44,79 @@ final class DeskReconnectTests: XCTestCase {
         let reconnect = DeskConnection(endpoint: endpoint, key: key)
         defer { reconnect.cancel() }
         reconnect.start()
+        try await waitUntil { hosts.count == 2 }
+    }
+
+    func testNewArrivalsCannotEvictAnAdmittedTLSHandshakeBeforeItsDeadline() async throws {
+        let key = PairingKey.generate()
+        let server = DeskServer(handshakeTimeout: 6)
+        var hosts: [DeskConnection] = []
+        var heartbeats = 0
+        var hostClosed = false
+        server.onConnection = { channel in
+            hosts.append(channel)
+            channel.onMessage = { if $0.kind == "heartbeat" { heartbeats += 1 } }
+            channel.onState = { if case .disconnected = $0 { hostClosed = true } }
+        }
+        try server.startLoopback(key: key, allowReconnect: true)
+        defer { server.stop() }
+        let endpoint = try await endpoint(for: server)
+        let stalled = (0..<3).map { _ in NWConnection(to: endpoint, using: .tcp) }
+        defer { stalled.forEach { $0.cancel() } }
+        stalled.forEach { $0.start(queue: .main) }
+        try await waitUntil { server.pendingHandshakeCount == 3 }
+
+        // The fourth admission is a real PSK-TLS client. A TCP-only loopback relay
+        // holds its first bytes, simulating slow network progress without replacing
+        // production TLS or adding IP aliases. It never interprets or logs TLS data.
+        let relay = try DelayedLoopbackTLSRelay(destination: endpoint)
+        defer { relay.stop() }
+        try await waitUntil { relay.port != nil }
+        let client = DeskConnection(endpoint: .hostPort(host: "127.0.0.1", port: try XCTUnwrap(relay.port)), key: key)
+        defer { client.cancel() }
+        var clientReady = false
+        var clientClosed = false
+        client.onState = {
+            if case .ready = $0 { clientReady = true }
+            if case .disconnected = $0 { clientClosed = true }
+        }
+        client.start()
+        try await waitUntil { server.pendingHandshakeCount == 4 && relay.hasHeldClientBytes }
+        try await Task.sleep(nanoseconds: 1_100_000_000)
+
+        // Four new arrivals used to rotate all four original admissions once
+        // their one-second residency elapsed, including the still-valid client.
+        var arrivals: [NWConnection] = []
+        defer { arrivals.forEach { $0.cancel() } }
+        for _ in 0..<6 {
+            let arrival = NWConnection(to: endpoint, using: .tcp)
+            arrivals.append(arrival)
+            arrival.start(queue: .main)
+            try await Task.sleep(nanoseconds: 40_000_000)
+            XCTAssertLessThanOrEqual(server.pendingHandshakeCount, 4)
+        }
+        XCTAssertEqual(server.pendingHandshakeCount, 4)
+        relay.releaseClientBytes()
+        try await waitUntil { clientReady || clientClosed || relay.isStopped }
+        XCTAssertTrue(clientReady, "An admitted legitimate client keeps its full six-second TLS deadline despite later unauthenticated arrivals.")
+        XCTAssertFalse(clientClosed)
+        XCTAssertFalse(relay.isStopped, "The server must not close the admitted handshake before its deadline.")
+        guard clientReady else { return }
+        try await waitUntil { hosts.count == 1 }
+        XCTAssertEqual(server.pendingHandshakeCount, 0, "Authentication retires the other stalled admissions.")
+
+        let interloper = NWConnection(to: endpoint, using: .tcp)
+        interloper.start(queue: .main)
+        defer { interloper.cancel() }
+        XCTAssertTrue(client.send(DeskMessage(kind: "heartbeat")))
+        try await waitUntil { heartbeats == 1 }
+        XCTAssertEqual(hosts.count, 1)
+        XCTAssertFalse(hostClosed, "Unauthenticated traffic cannot displace the authenticated session.")
+        client.cancel()
+        try await waitUntil { hostClosed }
+        let returning = DeskConnection(endpoint: endpoint, key: key)
+        defer { returning.cancel() }
+        returning.start()
         try await waitUntil { hosts.count == 2 }
     }
 
@@ -355,17 +428,67 @@ final class DeskReconnectTests: XCTestCase {
         XCTAssertEqual(server.port, pinned)
     }
 
+    func testStopDoesNotClearCallbacksInstalledByReentrantStart() async throws {
+        let key = PairingKey.generate()
+        let server = DeskServer()
+        defer { server.stop() }
+        try server.startLoopback(key: key)
+        try await waitUntil { server.port != nil }
+
+        var restarted = false
+        server.onStatus = { status in
+            guard status == "Stopped.", !restarted else { return }
+            restarted = true
+            try? server.startLoopback(key: key)
+            server.onConnection = { _ in }
+            server.onStatus = { _ in }
+            server.onStopped = { _ in }
+        }
+        server.stop()
+        XCTAssertTrue(restarted)
+        XCTAssertNotNil(server.onConnection)
+        XCTAssertNotNil(server.onStatus)
+        XCTAssertNotNil(server.onStopped)
+        try await waitUntil { server.port != nil }
+    }
+
+    func testInvalidBindHostIsRejectedWithoutDisturbingRunningServer() async throws {
+        XCTAssertEqual(DeskServer.canonicalBindHost("127.0.0.1"), "127.0.0.1")
+        XCTAssertEqual(DeskServer.canonicalBindHost("[::1]"), "::1")
+        XCTAssertEqual(DeskServer.canonicalBindHost("[FD7A:115C:A1E0:0::1]"), "fd7a:115c:a1e0::1")
+
+        let key = PairingKey.generate()
+        let server = DeskServer()
+        defer { server.stop() }
+        server.onConnection = { _ in }
+        try server.startLoopback(key: key)
+        try await waitUntil { server.port != nil }
+        let originalPort = server.port
+
+        for bad in ["", "   ", "0.0.0.0", "::", "[::]", "::ffff:0.0.0.0", "not a host",
+                    "example.com", "localhost", "127.0.0.1:58271", "fe80::1%en0"] {
+            XCTAssertNil(DeskServer.canonicalBindHost(bad), bad)
+            XCTAssertThrowsError(try server.start(key: key, name: "VisionDesk Test", bindHost: bad), bad) { error in
+                XCTAssertEqual(error as? DeskServerError, .invalidBindHost, bad)
+                XCTAssertNotNil((error as? DeskServerError)?.errorDescription, bad)
+            }
+            XCTAssertEqual(server.port, originalPort, "Rejected bindHost \(bad) must not stop the running server")
+            XCTAssertNotNil(server.onConnection, bad)
+        }
+    }
+
     private func endpoint(for server: DeskServer) async throws -> NWEndpoint {
         try await waitUntil { server.port != nil }
         let port = try XCTUnwrap(NWEndpoint.Port(rawValue: XCTUnwrap(server.port)))
         return .hostPort(host: "127.0.0.1", port: port)
     }
 
-    private func waitUntil(timeout: TimeInterval = 6, _ condition: @MainActor () -> Bool) async throws {
+    private func waitUntil(timeout: TimeInterval = 6, file: StaticString = #filePath, line: UInt = #line,
+                           _ condition: @MainActor () -> Bool) async throws {
         let deadline = ContinuousClock.now + .milliseconds(Int64(timeout * 1_000))
         while !condition() {
             guard ContinuousClock.now < deadline else {
-                XCTFail("Timed out waiting for a local transport event.")
+                XCTFail("Timed out waiting for a local transport event.", file: file, line: line)
                 throw WaitError.timeout
             }
             try await Task.sleep(nanoseconds: 10_000_000)
@@ -373,4 +496,90 @@ final class DeskReconnectTests: XCTestCase {
     }
 
     private enum WaitError: Error { case timeout }
+}
+
+/// One disposable TCP tunnel that delays only the client's first TLS bytes.
+/// All endpoints bind loopback, buffers are bounded, and no TLS content is inspected.
+@MainActor
+private final class DelayedLoopbackTLSRelay {
+    private let listener: NWListener
+    private let destination: NWEndpoint
+    private var downstream: NWConnection?
+    private var upstream: NWConnection?
+    private var heldClientBytes: Data?
+    private var stopped = false
+    var isStopped: Bool { stopped }
+    private(set) var port: NWEndpoint.Port?
+    var hasHeldClientBytes: Bool { heldClientBytes != nil }
+
+    init(destination: NWEndpoint) throws {
+        self.destination = destination
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: parameters, on: .any)
+        listener.stateUpdateHandler = { [weak self] state in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if case .ready = state { self.port = self.listener.port }
+            }
+        }
+        listener.newConnectionHandler = { [weak self] incoming in
+            MainActor.assumeIsolated {
+                guard let self, !self.stopped, self.downstream == nil else { incoming.cancel(); return }
+                self.downstream = incoming
+                let outgoing = NWConnection(to: self.destination, using: .tcp)
+                self.upstream = outgoing
+                incoming.start(queue: .main)
+                outgoing.start(queue: .main)
+                self.forward(from: outgoing, to: incoming)
+                incoming.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, complete, error in
+                    MainActor.assumeIsolated {
+                        guard let self, !self.stopped else { return }
+                        guard error == nil, !complete, let data, !data.isEmpty else { self.stop(); return }
+                        self.heldClientBytes = data
+                    }
+                }
+            }
+        }
+        listener.start(queue: .main)
+    }
+
+    func releaseClientBytes() {
+        guard !stopped, let bytes = heldClientBytes, let upstream, let downstream else { return }
+        heldClientBytes = nil
+        upstream.send(content: bytes, completion: .contentProcessed { [weak self] error in
+            MainActor.assumeIsolated {
+                guard let self, !self.stopped else { return }
+                guard error == nil else { self.stop(); return }
+                self.forward(from: downstream, to: upstream)
+            }
+        })
+    }
+
+    private func forward(from source: NWConnection, to target: NWConnection) {
+        source.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, complete, error in
+            MainActor.assumeIsolated {
+                guard let self, !self.stopped else { return }
+                guard error == nil, !complete, let data, !data.isEmpty else { self.stop(); return }
+                target.send(content: data, completion: .contentProcessed { [weak self] error in
+                    MainActor.assumeIsolated {
+                        guard let self, !self.stopped else { return }
+                        guard error == nil else { self.stop(); return }
+                        self.forward(from: source, to: target)
+                    }
+                })
+            }
+        }
+    }
+
+    func stop() {
+        guard !stopped else { return }
+        stopped = true
+        heldClientBytes = nil
+        listener.stateUpdateHandler = nil
+        listener.newConnectionHandler = nil
+        listener.cancel()
+        downstream?.cancel()
+        upstream?.cancel()
+    }
 }

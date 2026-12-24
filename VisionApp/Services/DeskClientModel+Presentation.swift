@@ -7,19 +7,24 @@ enum ConnectionDiagnostics {
         guard let receivedAt, receivedAt.isFinite, now.isFinite else { return "No decoded frame yet" }
         let seconds = max(0, now - receivedAt)
         if seconds < 1 { return "Less than 1 second ago" }
+        if seconds < 2 { return "1 second ago" }
         if seconds >= 3_600 { return "Over an hour ago" }
         return "\(Int(seconds)) seconds ago"
     }
 
     static func recoveryAdvice(isLinked: Bool, isResponsive: Bool, hasDisplays: Bool,
-                               retryExhausted: Bool, isRetrying: Bool) -> String {
+                               retryExhausted: Bool, isRetrying: Bool, canReconnect: Bool = true) -> String {
         if isLinked {
-            if !isResponsive { return "Check that your Mac is awake and on the network. Reconnect to try the connection again." }
+            if !isResponsive {
+                return canReconnect
+                    ? "Check that your Mac is awake and on the network. Reconnect to try the connection again."
+                    : "Check that your Mac is awake and on the network. If it stays silent, disconnect and pair again."
+            }
             if !hasDisplays { return "Check Screen Recording permission and the selected displays in VisionDesk on your Mac." }
-            return "When control is enabled, a paused screen accepts input again after a fresh frame arrives. For viewing only, choose Request Control or enable control on your Mac."
+            return "When control is enabled, a paused screen accepts input again after a fresh frame arrives. To control your Mac, choose Request Control or enable control on your Mac."
         }
         if retryExhausted { return "Automatic attempts have finished. Check that your Mac is awake and sharing, then choose Connect again." }
-        if isRetrying { return "Keep VisionDesk open while it tries your saved connection again." }
+        if isRetrying { return "Keep VisionDesk open while it connects to your Mac." }
         return "Start Sharing in VisionDesk on your Mac, then choose it here. Use the same network for nearby discovery."
     }
 }
@@ -34,7 +39,7 @@ extension DeskClientModel {
     var connectionLabel: String {
         // A silent Mac outranks the grant: control that cannot reach the Mac is not control.
         if isLinked, !isMacResponsive { return "Not responding" }
-        if canControl { return "Control enabled" }
+        if canControl { return isTestingInput ? "Test input enabled" : "Control enabled" }
         if isLinked { return "Viewing only" }
         if isReconnecting { return "Reconnecting" }
         if isConnecting { return "Connecting" }
@@ -44,7 +49,7 @@ extension DeskClientModel {
     /// The overview's control card: what is true now and the one control action that applies.
     var controlSummary: SessionCopy.ControlSummary {
         SessionCopy.controlSummary(isControlEnabled: isMacControlEnabled, isStopPending: isStopPending,
-                                   isMacResponsive: isMacResponsive, macStatus: statusText)
+                                   isMacResponsive: isMacResponsive, macStatus: statusText, testMode: isTestingInput)
     }
 
     /// How far the typed pairing key has got, for the line under its field. Counts only.

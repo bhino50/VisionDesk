@@ -19,7 +19,7 @@ func runCompanionLifecycleChecks(_ runner: CheckRunner) async {
         for (index, error) in errors.enumerated() {
             let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, remoteConfiguration: configuration, localAddresses: checkLocalAddresses, loadRemoteKey: {
                 loads[index] += 1; throw error
-            }, saveRemoteConfiguration: { _ in }, contentProvider: {
+            }, contentProvider: {
                 runner.expect(false, "terminal key error must not start capture")
                 throw CheckError.preparationAbandoned
             })
@@ -42,7 +42,7 @@ func runCompanionLifecycleChecks(_ runner: CheckRunner) async {
             loads += 1
             if loads == 1 { throw CheckError.preparationAbandoned }
             return key
-        }, saveRemoteConfiguration: { _ in }, contentProvider: {
+        }, contentProvider: {
             prepared = true
             throw CheckError.preparationAbandoned
         })
@@ -60,7 +60,7 @@ func runCompanionLifecycleChecks(_ runner: CheckRunner) async {
         var prepared = false
         var loads = 0
         let configuration = RemoteHostConfiguration(enabled: true, address: "100.64.0.77:58271", allowControl: false, keepAwake: false)
-        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, remoteConfiguration: configuration, localAddresses: checkLocalAddresses, loadRemoteKey: { loads += 1; return nil }, saveRemoteConfiguration: { _ in }, contentProvider: {
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, remoteConfiguration: configuration, localAddresses: checkLocalAddresses, loadRemoteKey: { loads += 1; return nil }, contentProvider: {
             prepared = true
             throw CheckError.preparationAbandoned
         })
@@ -69,10 +69,7 @@ func runCompanionLifecycleChecks(_ runner: CheckRunner) async {
         runner.expect(!prepared, "missing credentials must not start ScreenCaptureKit preparation")
         runner.expect(!model.busy && !model.sharing, "terminal configuration failure must remain idle")
         runner.expectEqual(model.status, "Remote pairing key is missing. Enable remote access again on this Mac.", "actionable repair message")
-        var stoppedConfiguration = configuration
-        stoppedConfiguration.sharingStopped = true
-        runner.expectEqual(model.remoteConfiguration, stoppedConfiguration,
-                           "preserve settings for explicit repair while persisting the terminal stop")
+        runner.expectEqual(model.remoteConfiguration, configuration, "preserve settings for explicit repair")
         try? await Task.sleep(nanoseconds: 2_300_000_000)
         runner.expectEqual(loads, 1, "missing credentials must not restart after the first retry interval")
         model.stop()
@@ -83,7 +80,7 @@ func runCompanionLifecycleChecks(_ runner: CheckRunner) async {
         let configuration = RemoteHostConfiguration(enabled: true, address: "invalid", allowControl: false, keepAwake: false)
         let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, remoteConfiguration: configuration, localAddresses: checkLocalAddresses, loadRemoteKey: {
             loaded = true; return nil
-        }, saveRemoteConfiguration: { _ in }, contentProvider: {
+        }, contentProvider: {
             prepared = true; throw CheckError.preparationAbandoned
         })
         model.start()
@@ -96,7 +93,7 @@ func runCompanionLifecycleChecks(_ runner: CheckRunner) async {
 
     await runner.check("Stop during asynchronous preparation abandons the session quietly") {
         let gate = PreparationGate()
-        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in }, contentProvider: {
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, contentProvider: {
             await gate.waitUntilReleased()
             throw CheckError.preparationAbandoned
         })
@@ -127,14 +124,14 @@ func runCompanionLifecycleChecks(_ runner: CheckRunner) async {
     }
 
     await runner.check("Enable input is refused while no headset is connected") {
-        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
         model.enableInput()
         runner.expect(!model.controlEnabled, "control must stay off with no connection")
         runner.expectEqual(model.status, "Connect the headset before enabling input.", "refusal message")
     }
 
     await runner.check("Enable input is refused when the heartbeat is stale on a live link") {
-        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
         // Linked, but no heartbeat has ever arrived, so the freshness window must refuse.
         model.connected = true
         model.enableInput()
@@ -143,7 +140,7 @@ func runCompanionLifecycleChecks(_ runner: CheckRunner) async {
     }
 
     await runner.check("Changing the input mode revokes control in both directions") {
-        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
         runner.expect(!model.testMode, "real control must be the default")
         model.testMode = true
 
@@ -163,14 +160,15 @@ func runCompanionLifecycleChecks(_ runner: CheckRunner) async {
         runner.expectEqual(model.status, "unchanged", "an unchanged mode must not revoke")
     }
 
-    await runner.check("Stop resets sharing, control, pairing key and previews") {
-        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
+    await runner.check("Stop resets sharing, control, pairing key and cached screen images") {
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned }, liveSession: { HostSessionObservation(onConsole: true, screenLocked: false, displaysAsleep: false) })
         model.sharing = true
         model.busy = true
         model.connected = true
         model.controlEnabled = true
+        model.deliverImage(syntheticJPEG(width: 8), displayID: 1)
         model.pairingKey = "0000-0000-0000-0000-0000-0000-0000-0000"
-        model.previews = [1: NSImage(size: CGSize(width: 2, height: 2))]
+        runner.expect(model.latestFrames[1] != nil, "fixture must have a cached image")
 
         model.stop()
         runner.expect(!model.sharing, "stop must clear sharing")
@@ -178,7 +176,7 @@ func runCompanionLifecycleChecks(_ runner: CheckRunner) async {
         runner.expect(!model.connected, "stop must clear the connection")
         runner.expect(!model.controlEnabled, "stop must revoke control")
         runner.expectEqual(model.pairingKey, "", "stop must clear the pairing key")
-        runner.expect(model.previews.isEmpty, "stop must drop cached previews")
+        runner.expect(model.latestFrames.isEmpty, "stop must drop cached images")
         runner.expectEqual(model.status, "Sharing stopped.", "status after stop")
 
         // Stop must stay idempotent so a second quit or sleep event cannot resurrect state.
@@ -187,7 +185,7 @@ func runCompanionLifecycleChecks(_ runner: CheckRunner) async {
     }
 
     await runner.check("Revoke releases control while leaving viewing available") {
-        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
         model.sharing = true
         model.connected = true
         model.controlEnabled = true
@@ -201,7 +199,7 @@ func runCompanionLifecycleChecks(_ runner: CheckRunner) async {
 
     await runner.check("A headset Stop stays stopped until an explicit authorized resume") {
         let configuration = RemoteHostConfiguration(enabled: true, address: "100.64.0.1:58271", allowControl: true, keepAwake: false)
-        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, remoteConfiguration: configuration, localAddresses: checkLocalAddresses, saveRemoteConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, remoteConfiguration: configuration, localAddresses: checkLocalAddresses, contentProvider: { throw CheckError.preparationAbandoned })
         model.testMode = true
         model.connected = true
         model.receive(DeskMessage(kind: "heartbeat"))
@@ -222,7 +220,7 @@ func runCompanionLifecycleChecks(_ runner: CheckRunner) async {
 
     await runner.check("A remembered viewing-only headset cannot grant itself control") {
         let configuration = RemoteHostConfiguration(enabled: true, address: "100.64.0.1:58271", allowControl: false, keepAwake: false)
-        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, remoteConfiguration: configuration, localAddresses: checkLocalAddresses, saveRemoteConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, remoteConfiguration: configuration, localAddresses: checkLocalAddresses, contentProvider: { throw CheckError.preparationAbandoned })
         model.testMode = true
         model.connected = true
         model.receive(DeskMessage(kind: "heartbeat"))
@@ -232,7 +230,7 @@ func runCompanionLifecycleChecks(_ runner: CheckRunner) async {
     }
 
     await runner.check("Continuous input updates diagnostics without redrawing the Mac UI for every event") {
-        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
         model.testMode = true
         model.connected = true
         model.receive(DeskMessage(kind: "heartbeat"))
@@ -253,7 +251,7 @@ func runCompanionLifecycleChecks(_ runner: CheckRunner) async {
     }
 
     await runner.check("Source losses and peer requests cannot force a keyframe storm") {
-        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
         guard let id = model.displays.first?.id else { runner.expect(false, "a display is required"); return }
         runner.expect(model.requestKeyframe(displayID: id, at: 100), "the first request is admitted")
         for index in 1..<50 {
@@ -266,7 +264,7 @@ func runCompanionLifecycleChecks(_ runner: CheckRunner) async {
 
     await runner.check("A one-time Mac control grant cannot override viewing-only reconnect policy") {
         let configuration = RemoteHostConfiguration(enabled: true, address: "100.64.0.1:58271", allowControl: false, keepAwake: false)
-        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, remoteConfiguration: configuration, localAddresses: checkLocalAddresses, saveRemoteConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, remoteConfiguration: configuration, localAddresses: checkLocalAddresses, contentProvider: { throw CheckError.preparationAbandoned })
         model.testMode = true
         model.connected = true
         model.receive(DeskMessage(kind: "heartbeat"))
@@ -283,7 +281,7 @@ func runCompanionLifecycleChecks(_ runner: CheckRunner) async {
 
     await runner.check("Headset Stop persists through reconnect and explicit Resume restores owner-approved control") {
         let configuration = RemoteHostConfiguration(enabled: true, address: "100.64.0.1:58271", allowControl: true, keepAwake: false)
-        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, remoteConfiguration: configuration, localAddresses: checkLocalAddresses, saveRemoteConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, remoteConfiguration: configuration, localAddresses: checkLocalAddresses, contentProvider: { throw CheckError.preparationAbandoned })
         model.testMode = true
         model.connected = true
         model.receive(DeskMessage(kind: "heartbeat"))
@@ -305,7 +303,7 @@ func runCompanionLifecycleChecks(_ runner: CheckRunner) async {
             NSWorkspace.sessionDidResignActiveNotification
         ]
         for name in notifications {
-            let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
+            let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
             model.sharing = true
             model.connected = true
             model.controlEnabled = true
@@ -322,7 +320,7 @@ func runCompanionLifecycleChecks(_ runner: CheckRunner) async {
     }
 
     await runner.check("A display arrangement change stops an active session") {
-        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
         model.sharing = true
         model.connected = true
         model.controlEnabled = true
@@ -340,7 +338,7 @@ func runCompanionLifecycleChecks(_ runner: CheckRunner) async {
     }
 
     await runner.check("Live display inventory is valid, unique and main-display first") {
-        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
         model.refreshInventory()
 
         runner.expect(!model.displays.isEmpty, "this Mac must report at least one display")
@@ -364,5 +362,33 @@ func runCompanionLifecycleChecks(_ runner: CheckRunner) async {
             runner.expectClose(info.pointWidth, Double(bounds.width), "\(info.name) point width matches CGDisplayBounds")
             runner.expectClose(info.pointHeight, Double(bounds.height), "\(info.name) point height matches CGDisplayBounds")
         }
+    }
+
+    await runner.check("Stop withdraws keepsPairing before sending the teardown notice and clears stale pending-control flags") {
+        let available = HostSessionObservation(onConsole: true, screenLocked: false, displaysAsleep: false)
+        var savedLAN = LANHostConfiguration.disabled
+        let gate = PreparationGate()
+        let remote = RemoteHostConfiguration(enabled: true, address: "100.64.0.1:58271", allowControl: true, keepAwake: false)
+        let model = CompanionModel(lanConfiguration: savedLAN, loadLANKey: { nil }, saveLANKey: { _ in }, deleteLANKey: {},
+                                   saveLANConfiguration: { savedLAN = $0 },
+                                   remoteConfiguration: remote, localAddresses: checkLocalAddresses,
+                                   loadRemoteKey: { PairingKey.generate() }, saveRemoteKey: { _ in }, deleteRemoteKey: {},
+                                   saveRemoteConfiguration: { _ in },
+                                   contentProvider: { await gate.waitUntilReleased(); throw CheckError.preparationAbandoned },
+                                   inventory: { [syntheticDisplay(1)] }, liveSession: { available },
+                                   keepAwake: KeepAwakeRecorder().hold, controlAccess: controlAccess(true))
+        model.start(allowControl: true)
+        model.sharing = true
+        model.listenerKeepsPairing = true
+        model.attach(DeskConnection(endpoint: .hostPort(host: "127.0.0.1", port: 1), key: PairingKey.generate()))
+        runner.expectEqual(model.lastHeadsetStatus?.keepsPairing, true, "connected status promises persistence while listening")
+        model.stop()
+        runner.expect(model.lastHeadsetStatus?.keepsPairing == nil, "teardown notice must not promise persistence")
+        model.disableRemoteAccess()
+        model.testMode = true
+        runner.expect(!savedLAN.ownerPaused, "stale remote sessionRequestedControl/autoEnablePending cannot pause LAN on testMode toggle")
+        model.stop()
+        gate.release()
+        await drainMainActor()
     }
 }

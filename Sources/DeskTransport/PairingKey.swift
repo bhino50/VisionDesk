@@ -32,6 +32,7 @@ public struct PairingKey: Sendable, CustomStringConvertible, CustomDebugStringCo
     }
 
     public init?(string: String) {
+        guard string.utf8.count <= 256 else { return nil }
         // Only ASCII hexadecimal, separators, and whitespace are accepted.
         let digits = string.unicodeScalars.filter { $0 != "-" && !CharacterSet.whitespacesAndNewlines.contains($0) }
         let hexadecimal = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
@@ -113,6 +114,7 @@ enum SecureParameters {
 
         let parameters = NWParameters(tls: tls, tcp: tcp)
         parameters.includePeerToPeer = true
+        parameters.serviceClass = .interactiveVideo
         return parameters
     }
 
@@ -120,8 +122,14 @@ enum SecureParameters {
         guard let tls = connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata else { return false }
         let metadata = tls.securityProtocolMetadata
         guard sec_protocol_metadata_get_negotiated_tls_protocol_version(metadata) == .TLSv12,
-              sec_protocol_metadata_get_negotiated_tls_ciphersuite(metadata).rawValue == TLS_PSK_WITH_AES_128_GCM_SHA256,
-              let protocolName = sec_protocol_metadata_get_negotiated_protocol(metadata) else { return false }
-        return String(cString: protocolName) == applicationProtocol
+              sec_protocol_metadata_get_negotiated_tls_ciphersuite(metadata).rawValue == TLS_PSK_WITH_AES_128_GCM_SHA256 else { return false }
+        if #available(macOS 15.5, iOS 18.5, visionOS 2.5, *) {
+            guard let protocolName = sec_protocol_metadata_copy_negotiated_protocol(metadata) else { return false }
+            defer { free(UnsafeMutableRawPointer(mutating: protocolName)) }
+            return String(cString: protocolName) == applicationProtocol
+        } else {
+            guard let protocolName = sec_protocol_metadata_get_negotiated_protocol(metadata) else { return false }
+            return String(cString: protocolName) == applicationProtocol
+        }
     }
 }

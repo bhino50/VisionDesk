@@ -3,8 +3,10 @@ import CoreGraphics
 import DeskCore
 import DeskTransport
 import Foundation
+import GameController
 import Network
 import SwiftUI
+import UIKit
 
 @MainActor
 final class DeskClientModel: ObservableObject {
@@ -31,6 +33,8 @@ final class DeskClientModel: ObservableObject {
     @Published private(set) var isConnecting = false
     @Published private(set) var isLinked = false
     @Published private(set) var isMacControlEnabled = false
+    @Published private(set) var isTestingInput = false
+    private var receivedExplicitInputMode = false
     @Published private(set) var statusText = ""
     @Published private(set) var displays: [DisplayStream] = []
     @Published private(set) var hasActiveWindow = false
@@ -50,12 +54,15 @@ final class DeskClientModel: ObservableObject {
     /// One remembered Mac, one Keychain item. A fixed account cannot orphan a
     /// secret behind a changed address.
     private static let rememberedAccount = "remembered-mac"
+    static let autoConnectSavedMacKey = "org.visiondesk.VisionDesk.autoConnectSavedMac"
 
     private let browser = DeskBrowser()
     private let retryDelays: [UInt64]
     private let keys: PairingKeyStore
     private let preferences: any RememberedMacStore
+    private let autoConnectDefaults: UserDefaults?
     private let makeConnection: @MainActor (NWEndpoint, PairingKey) -> DeskConnection
+    private let writeClipboard: @MainActor (String) -> Void
     private var subscriptions = Set<AnyCancellable>()
     private var lastKeyframeRequests: [UInt32: TimeInterval] = [:]
     private var connection: DeskConnection?
@@ -64,6 +71,7 @@ final class DeskClientModel: ObservableObject {
     private var backgroundDisconnectTask: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
     private var retry: RetryTarget?
+    var workspaceRoute: MacRoute? { isLinked ? retry?.route : nil }
     private var isBrowsing = false
     /// From the wearer's Stop until the Mac answers it; see `stopControl`. Readable so the views
     /// can say so, and set only here.
@@ -75,6 +83,52 @@ final class DeskClientModel: ObservableObject {
     let keyboard = KeyboardDelivery()
     @Published private(set) var keyboardNotice: String?
     @Published private(set) var keyboardPendingCount = 0
+    /// One keyboard opening owns input across the overview and every display window.
+    /// The immutable token prevents a dismissed sheet from cancelling its replacement.
+    enum KeyboardPresenter: Hashable {
+        case overview
+        case display(UInt32)
+    }
+    struct KeyboardPresentationTarget: Identifiable, Equatable {
+        let id: UUID
+        let displayID: UInt32
+        var automaticFocusID: String? = nil
+        var presenter: KeyboardPresenter? = nil
+        var usesHardwareKeyboard = false
+    }
+    @Published private(set) var keyboardPresentationTarget: KeyboardPresentationTarget?
+    @Published private(set) var hardwareKeyboardFocusRequest = UUID()
+    private var supportsKeyboardFocus = false
+    private var supportsFrameFeedback = false
+    private var supportsWindowPacing = false
+    private var supportsStopAcknowledgements = false
+    private var pendingStopRequestID: String?
+    private var pendingClipboardRequestID: String?
+    private var didAttemptAutoConnect = false
+    private var visibleDisplayWindows: [UUID: UInt32] = [:]
+    private var lastFullSizeIDs: [UInt32]?
+    @Published private(set) var supportsExtendedKeyboardKeys = false
+    @Published private(set) var supportsClipboardSync = false
+    @Published private(set) var clipboardNotice: String?
+    private var clipboardNoticeTask: Task<Void, Never>?
+    @Published private(set) var supportsSystemShortcutKeys = false
+    @Published var autoConnectSavedMac: Bool {
+        didSet {
+            guard oldValue != autoConnectSavedMac else { return }
+            autoConnectDefaults?.set(autoConnectSavedMac, forKey: Self.autoConnectSavedMacKey)
+        }
+    }
+    var onClipboardReceived: (@MainActor (String) -> Void)?
+    /// Injectable presence query; input itself stays on UIKit's focused text-input path.
+    var hardwareKeyboardIsConnected: () -> Bool = { GCKeyboard.coalesced != nil }
+    private var activeKeyboardPresentersByWindow: [UUID: KeyboardPresenter] = [:]
+    private var legacyActiveKeyboardPresenters: Set<KeyboardPresenter> = []
+    private var activeKeyboardPresenters: Set<KeyboardPresenter> {
+        legacyActiveKeyboardPresenters.union(activeKeyboardPresentersByWindow.values)
+    }
+    private var currentMacTextFocus: (id: String, displayID: UInt32)?
+    // Retained across reconnects so a retired focus notification cannot reopen a sheet.
+    private var seenMacTextFocusIDs: [String] = []
     private struct KeyboardPresentation {
         var pendingCount = 0
         var notice: String?
@@ -118,19 +172,26 @@ final class DeskClientModel: ObservableObject {
          linkPolicy: LinkMonitor.Policy = .standard,
          retryDelays: [UInt64] = DeskClientModel.reconnectDelays,
          dockLaunchTimeoutNanoseconds: UInt64 = 10_000_000_000,
+         autoConnectDefaults: UserDefaults? = nil,
          makeConnection: @escaping @MainActor (NWEndpoint, PairingKey) -> DeskConnection
-            = { DeskConnection(endpoint: $0, key: $1) }) {
+            = { DeskConnection(endpoint: $0, key: $1) },
+         writeClipboard: @escaping @MainActor (String) -> Void
+            = { UIPasteboard.general.string = $0 }) {
         self.dockLauncher = MacDockLauncherModel(timeoutNanoseconds: dockLaunchTimeoutNanoseconds)
         self.retryDelays = retryDelays
         self.keys = keys
         self.preferences = preferences
+        let resolvedAutoConnectDefaults = autoConnectDefaults
+            ?? (preferences is UserDefaultsRememberedMacStore ? .standard : nil)
+        self.autoConnectDefaults = resolvedAutoConnectDefaults
+        self.autoConnectSavedMac = (resolvedAutoConnectDefaults?.object(forKey: Self.autoConnectSavedMacKey) as? Bool) ?? false
         self.monitor = LinkMonitor(policy: linkPolicy)
         self.makeConnection = makeConnection
+        self.writeClipboard = writeClipboard
         // Every gate the input pipeline applies is this model's, and its only way to the Mac is
         // this model's send, so a failed send is handled exactly once, here.
         dockLauncher.canLaunch = { [weak self] in
-            guard let self else { return false }
-            return self.canControl && self.isMacResponsive
+            self?.canLaunchDockApps ?? false
         }
         dockLauncher.canRefresh = { [weak self] in
             guard let self else { return false }
@@ -139,7 +200,10 @@ final class DeskClientModel: ObservableObject {
         dockLauncher.send = { [weak self] in self?.send($0) ?? false }
         dockLauncher.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
             .store(in: &subscriptions)
-        keyboard.canControl = { [weak self] id in self?.canControl(displayID: id) ?? false }
+        keyboard.canControl = { [weak self] id in
+            guard let self else { return false }
+            return !self.isTestingInput && self.canControl(displayID: id)
+        }
         keyboard.send = { [weak self] in self?.send($0) ?? false }
         keyboard.onFailure = { [weak self] in self?.updateKeyboardPresentation(.notice($0)) }
         keyboard.onAccepted = { [weak self] in self?.updateKeyboardPresentation(.notice(nil)) }
@@ -173,6 +237,154 @@ final class DeskClientModel: ObservableObject {
         keyboardViewCancellationDepth += 1
         defer { keyboardViewCancellationDepth -= 1 }
         keyboard.cancel(displayID: displayID)
+    }
+
+    /// Called only by a deliberate Keyboard action, never by a sheet appearing or reconnecting.
+    func openKeyboard(displayID: UInt32, presenter: KeyboardPresenter? = nil) -> KeyboardPresentationTarget? {
+        guard isLinked, !isTestingInput, display(id: displayID) != nil else { return nil }
+        keyboard.cancel()
+        pointer.releaseGesture()
+        // Releasing a held pointer can synchronously fail and end the connection.
+        guard isLinked, !isTestingInput, display(id: displayID) != nil else { return nil }
+        let target = KeyboardPresentationTarget(id: UUID(), displayID: displayID, presenter: presenter)
+        keyboardPresentationTarget = target
+        return target
+    }
+
+    /// Only deliberate screen selection claims a physical receiver. A newly connected
+    /// keyboard, fresh frame, or reconnect never steals focus or starts typing on its own.
+    func selectHardwareKeyboard(displayID: UInt32) {
+        guard !isTestingInput, hardwareKeyboardIsConnected(), keyboard.isSupported,
+              activeKeyboardPresenters.contains(.display(displayID)), canControl(displayID: displayID) else { return }
+        keyboard.cancel()
+        pointer.releaseGesture()
+        guard isLinked, canControl(displayID: displayID) else { return }
+        if let existing = keyboardPresentationTarget, existing.usesHardwareKeyboard, existing.displayID == displayID {
+            hardwareKeyboardFocusRequest = UUID()
+            return
+        }
+        let target = KeyboardPresentationTarget(
+            id: UUID(), displayID: displayID, presenter: .display(displayID), usesHardwareKeyboard: true)
+        keyboardPresentationTarget = target
+        hardwareKeyboardFocusRequest = target.id
+    }
+
+    func hardwareKeyboardDidDisconnect() {
+        guard let target = keyboardPresentationTarget, target.usesHardwareKeyboard,
+              !hardwareKeyboardIsConnected() else { return }
+        closeKeyboard(target)
+    }
+
+    /// Native views register only their currently active presentation location. Selection
+    /// happens once when fresh Mac focus arrives, rather than racing observers in every window.
+    func updateKeyboardPresenter(_ presenter: KeyboardPresenter, isActive: Bool, windowID: UUID) {
+        let removed: KeyboardPresenter?
+        if isActive {
+            let previous = activeKeyboardPresentersByWindow.updateValue(presenter, forKey: windowID)
+            removed = previous == presenter ? nil : previous
+        } else if activeKeyboardPresentersByWindow[windowID] == presenter {
+            removed = activeKeyboardPresentersByWindow.removeValue(forKey: windowID)
+        } else {
+            removed = nil
+        }
+        if let removed, keyboardPresentationTarget?.presenter == removed,
+           !activeKeyboardPresenters.contains(removed) {
+            closeAutomaticKeyboard()
+        }
+    }
+
+    func updateKeyboardPresenter(_ presenter: KeyboardPresenter, isActive: Bool) {
+        if isActive {
+            legacyActiveKeyboardPresenters.insert(presenter)
+        } else {
+            legacyActiveKeyboardPresenters.remove(presenter)
+            if keyboardPresentationTarget?.presenter == presenter,
+               !activeKeyboardPresenters.contains(presenter) {
+                closeAutomaticKeyboard()
+            }
+        }
+    }
+
+    private func closeAutomaticKeyboard() {
+        guard let target = keyboardPresentationTarget,
+              target.automaticFocusID != nil || target.usesHardwareKeyboard else { return }
+        closeKeyboard(target)
+    }
+
+    private func receiveKeyboardFocus(_ message: DeskMessage) {
+        guard supportsKeyboardFocus, let id = message.focusID,
+              let displayID = message.displayID, let focused = message.textInputFocused else { return }
+        // Hardware typing owns the selected streamed screen without a modal. Mac text
+        // focus can change while using arrows/shortcuts, but cannot steal that ownership.
+        if let target = keyboardPresentationTarget, target.usesHardwareKeyboard {
+            if focused {
+                currentMacTextFocus = (id, displayID)
+                if !seenMacTextFocusIDs.contains(id) {
+                    seenMacTextFocusIDs.append(id)
+                    if seenMacTextFocusIDs.count > 128 { seenMacTextFocusIDs.removeFirst() }
+                }
+            }
+            else if currentMacTextFocus?.id == id { currentMacTextFocus = nil }
+            return
+        }
+        if !focused {
+            guard currentMacTextFocus?.id == id, currentMacTextFocus?.displayID == displayID else { return }
+            currentMacTextFocus = nil
+            closeAutomaticKeyboard()
+            return
+        }
+        guard !seenMacTextFocusIDs.contains(id) else { return }
+        seenMacTextFocusIDs.append(id)
+        if seenMacTextFocusIDs.count > 128 { seenMacTextFocusIDs.removeFirst() }
+        currentMacTextFocus = (id, displayID)
+        // A deliberate selection can renew focus while this screen's keyboard is already
+        // visible. Keep its immutable receiver ownership and track only the latest Mac focus.
+        if let target = keyboardPresentationTarget, target.automaticFocusID != nil,
+           target.displayID == displayID, let presenter = target.presenter,
+           activeKeyboardPresenters.contains(presenter), hasActiveWindow,
+           canControl(displayID: displayID), keyboard.isSupported { return }
+        closeAutomaticKeyboard()
+        // Ineligible focus events are consumed, never queued for a later foreground/resume.
+        // A manual keyboard remains its explicit owner's choice until it is dismissed.
+        guard !isTestingInput, keyboardPresentationTarget == nil, hasActiveWindow, canControl(displayID: displayID),
+              keyboard.isSupported else { return }
+        let presenter: KeyboardPresenter
+        if activeKeyboardPresenters.contains(.display(displayID)) { presenter = .display(displayID) }
+        else if activeKeyboardPresenters.contains(.overview) { presenter = .overview }
+        else { return }
+        keyboard.cancel()
+        pointer.releaseGesture()
+        guard isLinked, canControl(displayID: displayID) else { return }
+        keyboardPresentationTarget = KeyboardPresentationTarget(
+            id: UUID(), displayID: displayID, automaticFocusID: id, presenter: presenter)
+    }
+
+    func ownsKeyboard(_ target: KeyboardPresentationTarget) -> Bool {
+        keyboardPresentationTarget == target && isLinked && display(id: target.displayID) != nil
+            && (!target.usesHardwareKeyboard || (hardwareKeyboardIsConnected()
+                && activeKeyboardPresenters.contains(.display(target.displayID))))
+    }
+
+    func closeKeyboard(_ target: KeyboardPresentationTarget) {
+        guard keyboardPresentationTarget == target else { return }
+        keyboard.cancel(displayID: target.displayID)
+        keyboardPresentationTarget = nil
+    }
+
+    func cancelKeyboardInputFromView(target: KeyboardPresentationTarget) {
+        guard ownsKeyboard(target) else { return }
+        // Retain the deferred publication boundary used by native receiver dismantling.
+        cancelKeyboardInputFromView(displayID: target.displayID)
+    }
+
+    func sendKeyboardText(_ text: String, target: KeyboardPresentationTarget) -> Bool {
+        guard ownsKeyboard(target) else { return false }
+        return sendText(text, displayID: target.displayID)
+    }
+
+    func sendKeyboardKey(_ key: String, target: KeyboardPresentationTarget) {
+        guard ownsKeyboard(target) else { return }
+        sendKey(key, displayID: target.displayID)
     }
 
     private func updateKeyboardPresentation(_ change: KeyboardPresentationChange) {
@@ -240,7 +452,7 @@ final class DeskClientModel: ObservableObject {
     var dockApps: [DockAppInfo] { dockLauncher.apps }
 
     var canLaunchDockApps: Bool {
-        dockLauncher.isAvailable && !dockLauncher.isLaunching && canControl && isMacResponsive
+        !isTestingInput && dockLauncher.isAvailable && !dockLauncher.isLaunching && canControl && isMacResponsive
     }
 
     func refreshDockApps() { dockLauncher.refresh() }
@@ -249,6 +461,7 @@ final class DeskClientModel: ObservableObject {
         guard canLaunchDockApps else { return }
         if displayID != nil, !dockLauncher.supportsPlacement { return }
         if let displayID, display(id: displayID) == nil { return }
+        guard dockApps.contains(where: { $0.id == id }) else { return }
         // Switching the focused Mac app cannot leave a remote drag held in the old app.
         keyboard.cancel()
         pointer.releaseGesture()
@@ -260,7 +473,7 @@ final class DeskClientModel: ObservableObject {
     }
 
     func canControl(displayID: UInt32) -> Bool {
-        canControl && display(id: displayID)?.isFresh() == true
+        canControl && isMacResponsive && display(id: displayID)?.isFresh() == true
     }
 
     /// Whether this display's pointer has been placed in this session — by a Pointer pan, a
@@ -287,10 +500,19 @@ final class DeskClientModel: ObservableObject {
         hasActiveWindow && !isConnecting && retry?.isRetryable == true
     }
 
+    /// A failed save can leave the previous Mac in the Keychain. Do not show
+    /// that Mac's Connect button while redialling a different, temporary key.
+    var temporaryReconnectName: String? {
+        guard !isLinked, let retry, retry.isRetryable, let rememberedMac,
+              pairingPersistenceWarning != nil || retry.route != rememberedMac.route else { return nil }
+        return SessionCopy.macName(retry.name)
+    }
+
     /// Whether `resumeControl` would ask the Mac. Not while a Stop from this headset is still
     /// unanswered: a request queued behind it would only race the Stop it follows.
     var canResumeControl: Bool {
-        isLinked && hasActiveWindow && !stopAwaitingAcknowledgement
+        isLinked && hasActiveWindow && isMacResponsive && !isTestingInput
+            && !isMacControlEnabled && !stopAwaitingAcknowledgement
     }
 
     /// Whether a silent session will be recycled on its own if the silence continues.
@@ -315,17 +537,35 @@ final class DeskClientModel: ObservableObject {
         monitor.silence(at: uptime)
     }
 
-    func updateScene(_ id: UUID, phase: ScenePhase?) {
+    /// Visibility is independent of input ownership. Looking away or presenting
+    /// a sheet does not reduce a window that is still in the room to a preview.
+    private func sendWindowDemand() {
+        guard supportsWindowPacing, isLinked else { return }
+        let open = Set(visibleDisplayWindows.values)
+        let ids = displays.map(\.id).filter { open.contains($0) }.sorted()
+        guard lastFullSizeIDs != ids else { return }
+        if send(DeskMessage(kind: "displayDemand", fullSizeDisplayIDs: ids)) {
+            lastFullSizeIDs = ids
+        }
+    }
+
+    func updateScene(_ id: UUID, phase: ScenePhase?, displayID: UInt32? = nil) {
+        visibleDisplayWindows[id] = phase == nil || phase == .background ? nil : displayID
+        defer { sendWindowDemand() }
         backgroundDisconnectTask?.cancel()
         backgroundDisconnectTask = nil
         if let phase { scenePhases[id] = phase }
         else { scenePhases.removeValue(forKey: id) }
         let previouslyActive = hasActiveWindow
-        hasActiveWindow = scenePhases.values.contains(.active)
+        let active = scenePhases.values.contains(.active)
+        if active != previouslyActive { hasActiveWindow = active }
         // Closing an unrelated background screen must not discard typing queued by a
         // still-active screen. Its native receiver handles that keyboard's own focus loss;
         // this model-wide cancellation is for losing every active window.
-        if !hasActiveWindow { keyboard.cancel() }
+        if !hasActiveWindow {
+            keyboard.cancel()
+            closeAutomaticKeyboard()
+        }
         if hasActiveWindow {
             startDiscovery()
             if !previouslyActive {
@@ -355,7 +595,7 @@ final class DeskClientModel: ObservableObject {
                 guard let self, !Task.isCancelled, !self.hasActiveWindow,
                       self.scenePhases.isEmpty || self.scenePhases.values.allSatisfy({ $0 == .background }) else { return }
                 self.backgroundDisconnectTask = nil
-                self.disconnect(message: "Connect again when you are ready.")
+                self.suspendForBackground()
                 self.stopDiscovery()
             }
         }
@@ -391,11 +631,7 @@ final class DeskClientModel: ObservableObject {
             connectionMessage = SessionCopy.incompleteKeyMessage
             return
         }
-        pairingPersistenceWarning = nil
-        lastConnectionFailure = nil
-        reconnectAttempt = 0
-        retryExhausted = false
-        monitor.resetAutomaticRecoveries()
+        beginNewPairing()
         attempt(RetryTarget(route: MacRoute(address), name: address.host, key: key,
                             origin: .typed, shouldRemember: remembersThisMac))
     }
@@ -419,12 +655,17 @@ final class DeskClientModel: ObservableObject {
             connectionMessage = "There is no saved pairing key for \(remembered.name) on this Vision Pro. \(SessionCopy.forgetSavedMacAdvice)"
             return
         }
-        lastConnectionFailure = nil
-        reconnectAttempt = 0
-        retryExhausted = false
-        monitor.resetAutomaticRecoveries()
+        beginNewPairing()
         attempt(RetryTarget(route: remembered.route, name: remembered.name, key: key,
                             origin: .saved, shouldRemember: false))
+    }
+
+    func connectAutomaticallyIfEnabled() {
+        // The first scene can run this before it is active. Keep the attempt for when it is.
+        guard !didAttemptAutoConnect, hasActiveWindow else { return }
+        didAttemptAutoConnect = true
+        guard autoConnectSavedMac, rememberedMac != nil, !isLinked, !isConnecting, !isReconnecting else { return }
+        connectRemembered()
     }
 
     /// Dials the same Mac again at once, with the key already in memory for it: one this session
@@ -439,11 +680,12 @@ final class DeskClientModel: ObservableObject {
     func reconnectNow() {
         guard canReconnectNow, let target = retry else { return }
         monitor.resetAutomaticRecoveries()
-        if isLinked { tearDown(message: nil, notifiesMac: false) }
+        let replacesLiveSession = isLinked
+        if replacesLiveSession { tearDown(message: nil, notifiesMac: false, restartsDiscovery: false) }
         cancelRetry()
         reconnectAttempt = 0
         retryExhausted = false
-        attempt(target)
+        attempt(target, replacesLiveSession: replacesLiveSession)
         // Reported as a reconnection across the attempt itself, as a scheduled one is.
         guard isConnecting else { return }
         isReconnecting = true
@@ -453,10 +695,6 @@ final class DeskClientModel: ObservableObject {
     /// Stops remembering the saved Mac and removes its key from this device. An
     /// active session keeps viewing; it simply will not come back on its own.
     func forgetRememberedMac() {
-        cancelRetry()
-        retry = nil
-        reconnectAttempt = 0
-        retryExhausted = false
         let name = rememberedMac?.name ?? "this Mac"
         do {
             // The key goes first. A cleared preference with a surviving Keychain
@@ -466,6 +704,10 @@ final class DeskClientModel: ObservableObject {
             connectionMessage = Self.message(for: error, fallback: "The saved pairing key could not be removed. Unlock this device and try again.")
             return
         }
+        cancelRetry()
+        retry = nil
+        reconnectAttempt = 0
+        retryExhausted = false
         preferences.clear()
         lastConnectionFailure = nil
         rememberedMac = nil
@@ -485,18 +727,27 @@ final class DeskClientModel: ObservableObject {
     /// it keeps its pairing; see `macKeepsPairing()`.
     func connect(to endpoint: NWEndpoint, key: PairingKey, name: String) {
         guard hasActiveWindow, !isLinked, !isConnecting else { return }
-        pairingPersistenceWarning = nil
-        lastConnectionFailure = nil
-        // Deliberate nearby pairing gets the same fresh silence-recovery allowance as a
-        // typed or saved connection. Scheduled retries use the private entry point below.
-        monitor.resetAutomaticRecoveries()
+        beginNewPairing()
         let target = MacRoute(endpoint).map {
             RetryTarget(route: $0, name: name, key: key, origin: .nearby, shouldRemember: false)
         }
         connect(to: endpoint, key: key, name: name, remembering: target)
     }
 
-    private func connect(to endpoint: NWEndpoint, key: PairingKey, name: String, remembering target: RetryTarget?) {
+    /// A deliberate connection replaces any previous retry state. Scheduled
+    /// redials skip this reset so their recovery budget remains bounded.
+    private func beginNewPairing() {
+        cancelRetry()
+        retry = nil
+        reconnectAttempt = 0
+        retryExhausted = false
+        pairingPersistenceWarning = nil
+        lastConnectionFailure = nil
+        monitor.resetAutomaticRecoveries()
+    }
+
+    private func connect(to endpoint: NWEndpoint, key: PairingKey, name: String, remembering target: RetryTarget?,
+                         replacesLiveSession: Bool = false) {
         guard hasActiveWindow, !isLinked, !isConnecting else { return }
         // Only the scheduled wait is dropped here. `isReconnecting` is left alone so
         // the UI keeps reporting a reconnection across the attempt itself.
@@ -532,7 +783,7 @@ final class DeskClientModel: ObservableObject {
                 self.dockLauncher.beginSession(id)
                 self.monitor.linked(at: Self.now())
                 self.rememberIfRequested()
-                _ = self.connection?.send(DeskMessage(kind: "capabilities", videoCodec: DeskMessage.supportedVideoCodec, dockLauncher: true, keyboardAcknowledgements: true))
+                guard self.send(DeskMessage(kind: "capabilities", videoCodec: DeskMessage.supportedVideoCodec, dockLauncher: true, keyboardAcknowledgements: true, keyboardFocus: true, extendedKeyboardKeys: true, frameFeedback: true, atomicClicks: true, windowPacing: true, stopAcknowledgements: true, clipboardSync: true, systemShortcutKeys: true)) else { return }
                 self.replayStopIfPending()
                 // Either send above can fail and end this session from inside the call.
                 guard self.connectionID == id else { return }
@@ -548,11 +799,39 @@ final class DeskClientModel: ObservableObject {
             if !self.isMacResponsive { self.isMacResponsive = true }
             self.receive(message)
         }
-        channel.start()
+        guard replacesLiveSession else {
+            channel.start()
+            return
+        }
+        // The companion accepts one live session. A replacement can arrive before
+        // the close, resetting its socket and costing a full handshake timeout.
+        // Reserve this manual attempt now, then briefly let the old channel close.
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self, weak channel] in
+            guard let self, self.connectionID == id else { return }
+            guard self.hasActiveWindow else {
+                self.tearDown(message: nil, notifiesMac: false)
+                return
+            }
+            channel?.start()
+        }
     }
 
-    /// The explicit action. Clears automatic reconnection, so a Mac the owner hung
-    /// up on — or a window that went to the background — never comes back by itself.
+    /// Backgrounding releases transport and input without turning a temporary app switch
+    /// into an explicit hang-up. Only an already eligible route can resume in foreground.
+    private func suspendForBackground() {
+        guard isLinked || isConnecting || connection != nil || retry != nil else {
+            if !pairingCode.isEmpty { pairingCode = "" }
+            return
+        }
+        cancelRetry()
+        if retry?.isRetryable != true { retry = nil }
+        lastConnectionFailure = nil
+        tearDown(message: retry == nil ? "Connect again when you are ready." : "Your Mac will reconnect when you return.",
+                 notifiesMac: false)
+    }
+
+    /// The explicit action clears automatic reconnection, so a Mac the owner hung up
+    /// on never comes back by itself.
     func disconnect(message: String? = nil) {
         lastConnectionFailure = nil
         backgroundDisconnectTask?.cancel()
@@ -569,15 +848,79 @@ final class DeskClientModel: ObservableObject {
         send(DeskMessage(kind: "requestControl"))
     }
 
+    func sendClipboardToMac(_ text: String) {
+        guard isLinked, supportsClipboardSync, canControl, !isTestingInput else { return }
+        if text.isEmpty {
+            showClipboardNotice("Vision Pro clipboard is empty.")
+            return
+        }
+        if text.utf8.count > DeskMessage.maximumClipboardBytes {
+            showClipboardNotice("Clipboard text is too large (max 64 KB).")
+            return
+        }
+        guard send(DeskMessage(kind: "clipboard", clipboardText: text)) else {
+            if isLinked { showClipboardNotice("The connection is busy. Try again.") }
+            return
+        }
+        showClipboardNotice("Sent clipboard to Mac.")
+    }
+
+    func requestClipboardFromMac() {
+        guard isLinked, supportsClipboardSync, canControl, !isTestingInput else { return }
+        let id = UUID().uuidString
+        pendingClipboardRequestID = id
+        showClipboardNotice(nil)
+        _ = send(DeskMessage(kind: "requestClipboard", clipboardRequestID: id))
+    }
+
+    func sendSystemShortcut(_ key: String, displayID: UInt32) {
+        guard isLinked, supportsSystemShortcutKeys, !isTestingInput,
+              canControl(displayID: displayID), DeskMessage.systemKeys.contains(key) else { return }
+        guard pointer.prepareKeyboardInput(displayID: displayID) else { return }
+        // A shortcut can change the Mac's focus, so it waits its turn behind text still being typed.
+        if keyboard.isSupported {
+            keyboard.enqueueKey(key, displayID: displayID)
+        } else {
+            _ = send(DeskMessage(kind: "input", displayID: displayID, action: "key", text: key))
+        }
+    }
+
+    /// Reports one copy or paste, then clears it so it never describes an older action.
+    private func showClipboardNotice(_ notice: String?) {
+        clipboardNoticeTask?.cancel()
+        clipboardNoticeTask = nil
+        clipboardNotice = notice
+        guard notice != nil else { return }
+        clipboardNoticeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(6))
+            guard !Task.isCancelled else { return }
+            self?.clipboardNotice = nil
+        }
+    }
+
+    func requestKeyframe(displayID: UInt32) {
+        guard isLinked, displayID != 0 else { return }
+        _ = send(DeskMessage(kind: "keyframe", displayID: displayID))
+    }
+
     /// The wearer's Stop. Its intent is recorded, and written to the preference store, before
     /// anything is sent: the release and the Stop below can each fail and end the session from
     /// inside this call, or this process can end before the Stop leaves, and the next session
     /// with this Mac must still open by repeating it. See `stoppedRoutes`.
     func stopControl() {
+        displays.forEach { $0.invalidateInput() }
+        closeAutomaticKeyboard()
         keyboard.cancel()
         dockLauncher.controlBecameUnavailable()
-        if let sessionRoute, stoppedRoutes.insert(sessionRoute).inserted {
+        if let sessionRoute, !PendingStopsCodec.requiresStop(for: sessionRoute, in: stoppedRoutes) {
+            stoppedRoutes.insert(sessionRoute)
             preferences.saveStoppedRoutes(stoppedRoutes)
+            // The bounded store can replace the entire set with a conservative Stop
+            // for every route. Honor it immediately. Otherwise a grant before relaunch
+            // could overwrite that decision with the older, narrower list.
+            if preferences.loadStoppedRoutes().contains(PendingStopsCodec.overflowStop) {
+                stoppedRoutes = [PendingStopsCodec.overflowStop]
+            }
         }
         if isLinked {
             isMacControlEnabled = false
@@ -586,7 +929,7 @@ final class DeskClientModel: ObservableObject {
         }
         pointer.releaseGesture()
         guard isLinked else { return }
-        send(DeskMessage(kind: "stop"))
+        send(makeStopMessage())
     }
 
     /// Repeats the wearer's Stop on a session that opened while it was still pending. Called
@@ -598,7 +941,14 @@ final class DeskClientModel: ObservableObject {
         guard isLinked, let sessionRoute, PendingStopsCodec.requiresStop(for: sessionRoute, in: stoppedRoutes) else { return }
         stopAwaitingAcknowledgement = true
         statusText = SessionCopy.controlStoppedStatus
-        send(DeskMessage(kind: "stop"))
+        send(makeStopMessage())
+    }
+
+    private func makeStopMessage() -> DeskMessage {
+        guard supportsStopAcknowledgements else { return DeskMessage(kind: "stop") }
+        let id = pendingStopRequestID ?? UUID().uuidString
+        pendingStopRequestID = id
+        return DeskMessage(kind: "stop", stopRequestID: id)
     }
 
     /// The Mac said, inside this authenticated session, that it keeps this pairing: its key and its
@@ -654,7 +1004,9 @@ final class DeskClientModel: ObservableObject {
         lastConnectionFailure = reason
         let target = retry
         let wasEstablished = isLinked
-        tearDown(message: reason, notifiesMac: false, keepsPairingCode: !wasEstablished)
+        let willRetry = target?.isRetryable == true && hasActiveWindow
+        tearDown(message: SessionCopy.plainReason(reason), notifiesMac: false,
+                 keepsPairingCode: !wasEstablished, restartsDiscovery: !willRetry)
         if let target, target.isRetryable {
             guard hasActiveWindow else { return }
             scheduleRetry(target)
@@ -677,6 +1029,7 @@ final class DeskClientModel: ObservableObject {
             isReconnecting = false
             retryExhausted = true
             connectionMessage = SessionCopy.gaveUp(on: target.name, everConnected: target.hasLinked)
+            startDiscovery()
             return
         }
         let seconds = retryDelays[reconnectAttempt]
@@ -696,6 +1049,7 @@ final class DeskClientModel: ObservableObject {
             guard self.hasActiveWindow, !self.isLinked, !self.isConnecting,
                   let current = self.retry, current.isRetryable else {
                 self.isReconnecting = false
+                self.startDiscovery()
                 return
             }
             self.attempt(current)
@@ -717,7 +1071,7 @@ final class DeskClientModel: ObservableObject {
         isReconnecting = false
     }
 
-    private func attempt(_ target: RetryTarget) {
+    private func attempt(_ target: RetryTarget, replacesLiveSession: Bool = false) {
         // Every route the model makes has an endpoint, so this cannot fail today. It still reports
         // rather than returning quietly, because a silent return here would leave the UI reporting
         // a reconnection forever.
@@ -725,9 +1079,11 @@ final class DeskClientModel: ObservableObject {
             cancelRetry()
             retry = nil
             connectionMessage = "The saved connection to \(target.name) is no longer usable. \(SessionCopy.forgetSavedMacAdvice)"
+            startDiscovery()
             return
         }
-        connect(to: endpoint, key: target.key, name: target.name, remembering: target)
+        connect(to: endpoint, key: target.key, name: target.name, remembering: target,
+                replacesLiveSession: replacesLiveSession)
     }
 
     /// Ends the session and releases everything the Mac is holding. Deliberately
@@ -740,11 +1096,27 @@ final class DeskClientModel: ObservableObject {
     ///
     /// `notifiesMac` sends the Stop that pauses the Mac's control grant, which only a deliberate
     /// hang-up wants. `keepsPairingCode` leaves a typed code for an attempt that never linked.
-    private func tearDown(message: String?, notifiesMac: Bool = true, keepsPairingCode: Bool = false) {
+    private func tearDown(message: String?, notifiesMac: Bool = true, keepsPairingCode: Bool = false,
+                          restartsDiscovery: Bool = true) {
         let channel = connection
         let wasLinked = isLinked
         connectionID = nil
         keyboard.cancel(endSession: true)
+        updateKeyboardPresentation(.notice(nil))
+        keyboardPresentationTarget = nil
+        supportsKeyboardFocus = false
+        supportsWindowPacing = false
+        supportsStopAcknowledgements = false
+        pendingStopRequestID = nil
+        lastFullSizeIDs = nil
+        pointer.supportsAtomicClicks = false
+        supportsFrameFeedback = false
+        supportsExtendedKeyboardKeys = false
+        supportsClipboardSync = false
+        supportsSystemShortcutKeys = false
+        showClipboardNotice(nil)
+        pendingClipboardRequestID = nil
+        currentMacTextFocus = nil
         dockLauncher.endSession()
         pointer.releaseGesture()
         if wasLinked, notifiesMac { _ = channel?.send(DeskMessage(kind: "stop")) }
@@ -757,10 +1129,14 @@ final class DeskClientModel: ObservableObject {
         isConnecting = false
         isLinked = false
         isMacControlEnabled = false
+        isTestingInput = false
+        receivedExplicitInputMode = false
         stopAwaitingAcknowledgement = false
         if !keepsPairingCode { pairingCode = "" }
         displays.forEach { stream in
             stream.onKeyframeNeeded = nil
+            stream.onInputInvalidated = nil
+            stream.onDecodedVideo = nil
             stream.clear()
         }
         displays = []
@@ -768,7 +1144,7 @@ final class DeskClientModel: ObservableObject {
         pointer.forgetAllPositions()
         statusText = ""
         connectionMessage = message
-        startDiscovery()
+        if restartsDiscovery { startDiscovery() }
     }
 
     private static func message(for error: Error, fallback: String) -> String {
@@ -788,6 +1164,38 @@ final class DeskClientModel: ObservableObject {
         switch message.kind {
         case "capabilities":
             if message.keyboardAcknowledgements == true { keyboard.enable() }
+            if message.keyboardFocus == true { supportsKeyboardFocus = true }
+            if message.stopAcknowledgements == true { supportsStopAcknowledgements = true }
+            if message.atomicClicks == true { pointer.supportsAtomicClicks = true }
+            if message.frameFeedback == true { supportsFrameFeedback = true }
+            if message.extendedKeyboardKeys == true {
+                supportsExtendedKeyboardKeys = true
+                keyboard.enableExtendedKeys()
+            }
+            if message.clipboardSync == true { supportsClipboardSync = true }
+            if message.systemShortcutKeys == true {
+                supportsSystemShortcutKeys = true
+                keyboard.enableSystemShortcutKeys()
+            }
+            if message.windowPacing == true {
+                supportsWindowPacing = true
+                sendWindowDemand()
+            }
+        case "clipboard":
+            guard supportsClipboardSync,
+                  let expected = pendingClipboardRequestID,
+                  message.clipboardRequestID == expected,
+                  let text = message.clipboardText else { return }
+            pendingClipboardRequestID = nil
+            if text.isEmpty {
+                showClipboardNotice("Mac clipboard is empty.")
+            } else {
+                writeClipboard(text)
+                onClipboardReceived?(text)
+                showClipboardNotice("Copied from Mac.")
+            }
+        case "keyboardFocus":
+            receiveKeyboardFocus(message)
         case "keyboardResult":
             keyboard.receive(message)
         case "apps", "appLaunchResult":
@@ -795,20 +1203,46 @@ final class DeskClientModel: ObservableObject {
         case "displays":
             guard let infos = message.displays else { return }
             applyDisplays(infos)
+            sendWindowDemand()
         case "frame":
             guard let id = message.displayID, let jpeg = message.jpeg else { return }
             display(id: id)?.accept(jpeg: jpeg)
         case "video":
-            guard let id = message.displayID, let video = message.video else { return }
-            display(id: id)?.accept(video: video)
+            guard let id = message.displayID, let video = message.video, let stream = display(id: id) else { return }
+            stream.accept(video: video)
+            // A resize or overload can recover from an already queued keyframe
+            // without requesting another one. The old gesture still has to end.
+            if stream.receivedAt == nil { cancelInput(displayID: id) }
         case "status":
             if let status = message.status { statusText = String(status.prefix(500)) }
+            if message.status == DeskMessage.clipboardTooLargeStatus, pendingClipboardRequestID != nil {
+                pendingClipboardRequestID = nil
+                showClipboardNotice("Mac clipboard text is too large (max 64 KB).")
+            }
             // Only this authenticated session can say so; a Bonjour record can be published by anyone.
             if message.keepsPairing == true { macKeepsPairing() }
+            if let testing = inputMode(from: message), testing != isTestingInput {
+                // A counted gesture never placed a real pointer. Neither a held
+                // drag nor an earlier grant can cross between these modes.
+                isMacControlEnabled = false
+                isTestingInput = testing
+                if let target = keyboardPresentationTarget { closeKeyboard(target) }
+                keyboard.cancel()
+                dockLauncher.controlBecameUnavailable()
+                pointer.releaseGesture()
+                guard isLinked else { return }
+                pointer.forgetAllPositions()
+            }
             if message.controlEnabled == false {
+                displays.forEach { $0.invalidateInput() }
+                closeAutomaticKeyboard()
                 keyboard.cancel()
                 isMacControlEnabled = false
-                stopAwaitingAcknowledgement = false
+                if !supportsStopAcknowledgements || pendingStopRequestID == nil
+                    || message.stopRequestID == pendingStopRequestID {
+                    stopAwaitingAcknowledgement = false
+                    pendingStopRequestID = nil
+                }
                 pointer.releaseGesture()
                 dockLauncher.controlBecameUnavailable()
             } else if message.controlEnabled == true, !stopAwaitingAcknowledgement {
@@ -816,9 +1250,9 @@ final class DeskClientModel: ObservableObject {
                 // overwriting the grant with local focus state would only discard it and
                 // leave control off until someone re-enabled it at the Mac.
                 isMacControlEnabled = true
-                // A grant after the Stop was answered is new consent: the Stop is over, and no
-                // later session with this Mac repeats it.
-                if let sessionRoute, stoppedRoutes.remove(sessionRoute) != nil {
+                // Only a real grant can end an earlier Stop. Permission to count
+                // gestures must leave that Stop in force on the next connection.
+                if !isTestingInput, let sessionRoute, stoppedRoutes.remove(sessionRoute) != nil {
                     preferences.saveStoppedRoutes(stoppedRoutes)
                 }
             }
@@ -827,35 +1261,50 @@ final class DeskClientModel: ObservableObject {
         }
     }
 
+    /// Once a companion reports its mode explicitly, omitted fields mean unchanged.
+    /// Older companions only identify the mode in their two exact grant notices.
+    private func inputMode(from message: DeskMessage) -> Bool? {
+        if let testing = message.testMode {
+            receivedExplicitInputMode = true
+            return testing
+        }
+        guard !receivedExplicitInputMode, message.controlEnabled == true else { return nil }
+        switch message.status {
+        case "Test input enabled. Gestures are counted without moving the pointer.": return true
+        case "Mac control enabled for all shared displays.": return false
+        default: return nil
+        }
+    }
+
     /// Installs the Mac's display list.
     ///
-    /// Everything here that can send — the release of a gesture on a removed display, the
-    /// keyframe a resized display asks for — runs with the new list already installed and is
-    /// followed by a check that the session survived it. A send that fails tears the session
-    /// down from inside this call, and a list assigned after that would put live-looking
-    /// streams back onto a session that no longer exists; installing first means the teardown
-    /// empties the list it actually has to empty.
+    /// Releasing a gesture or requesting a keyframe can tear down the session synchronously
+    /// if the send fails. Check the link after each, before installing or updating streams.
     private func applyDisplays(_ infos: [DisplayInfo]) {
         guard infos.count <= DeskMessage.maximumSharedDisplays else { return }
         var ids = Set<UInt32>()
         // `isValid` also rules out id 0, oversized pixel sizes, and a pointWidth or
         // pointHeight that would make every coordinate unmappable on the Mac.
         let valid = infos.filter { $0.isValid && ids.insert($0.id).inserted }
-        // A hotplug or rotation on another screen does not change the destination that
-        // already owns admitted typing. Cancel only removed or remapped destinations.
-        for stream in displays where !valid.contains(where: {
-            $0.id == stream.info.id && !Self.mapsPositionsDifferently(stream.info, $0)
-        }) {
-            keyboard.cancel(displayID: stream.id)
+        if let target = keyboardPresentationTarget, !valid.contains(where: { $0.id == target.displayID }) {
+            closeKeyboard(target)
         }
-        if let active = pointer.activeDisplayID, !valid.contains(where: { $0.id == active }) {
-            pointer.releaseGesture()
+        // End input before losing the old coordinate mapping or discarding a picture.
+        // Even a pixel-only resize can lose and regain freshness between heartbeats.
+        for stream in displays where !valid.contains(where: {
+            $0.id == stream.id && !Self.mapsPositionsDifferently(stream.info, $0)
+                && $0.width == stream.info.width && $0.height == stream.info.height
+        }) {
+            cancelInput(displayID: stream.id)
+            if keyboardPresentationTarget?.displayID == stream.id { closeAutomaticKeyboard() }
             guard isLinked else { return }
         }
         for removed in displays where !valid.contains(where: { $0.id == removed.id }) {
             // Detached before clearing, because clearing demands a keyframe and there is no
             // display left to send one for. A stream being discarded has nothing to ask for.
             removed.onKeyframeNeeded = nil
+            removed.onInputInvalidated = nil
+            removed.onDecodedVideo = nil
             removed.clear()
             lastKeyframeRequests[removed.id] = nil
             pointer.forgetPosition(displayID: removed.id)
@@ -867,27 +1316,39 @@ final class DeskClientModel: ObservableObject {
             return existing
         }
         for update in updates {
-            let id = update.info.id
             // A normalized position lands somewhere else on the Mac once the display's point
-            // geometry changes, so clicking at the remembered one would move the pointer. A
-            // gesture holding the button there is released first, at the position it pressed.
+            // geometry changes. A pixel-only resize preserves the placement.
             if Self.mapsPositionsDifferently(update.stream.info, update.info) {
-                if pointer.activeDisplayID == id {
-                    pointer.releaseGesture()
-                    guard isLinked else { return }
-                }
-                pointer.forgetPosition(displayID: id)
+                pointer.forgetPosition(displayID: update.info.id)
             }
             update.stream.update(info: update.info)
             guard isLinked else { return }
         }
     }
 
+    private func cancelInput(displayID: UInt32) {
+        display(id: displayID)?.invalidateInput()
+        keyboard.cancel(displayID: displayID)
+        if pointer.activeDisplayID == displayID { pointer.releaseGesture() }
+    }
+
     private func makeStream(for info: DisplayInfo) -> DisplayStream {
         let stream = DisplayStream(info: info)
         let id = info.id
+        stream.onDecodedVideo = { [weak self, weak stream] sequence in
+            guard let self, self.supportsFrameFeedback, self.isLinked, let stream,
+                  self.display(id: id) === stream else { return }
+            _ = self.connection?.send(DeskMessage(kind: "frameReceipt", displayID: id, decodedSequence: sequence))
+        }
+        stream.onInputInvalidated = { [weak self] in
+            self?.cancelInput(displayID: id)
+        }
         stream.onKeyframeNeeded = { [weak self] in
             guard let self else { return }
+            // A failed decode may happen between heartbeats. Throttle requests
+            // only after cancelling any input that depended on that picture.
+            self.cancelInput(displayID: id)
+            guard self.isLinked else { return }
             let now = ProcessInfo.processInfo.systemUptime
             guard now - (self.lastKeyframeRequests[id] ?? -.infinity) >= 0.5 else { return }
             self.lastKeyframeRequests[id] = now
@@ -909,6 +1370,12 @@ final class DeskClientModel: ObservableObject {
             while !Task.isCancelled {
                 guard let self, self.isLinked else { return }
                 self.keyboard.validateAvailability()
+                if let target = self.keyboardPresentationTarget,
+                   target.automaticFocusID != nil || target.usesHardwareKeyboard,
+                   (!self.canControl(displayID: target.displayID)
+                    || (target.usesHardwareKeyboard && !self.hardwareKeyboardIsConnected())) {
+                    self.closeAutomaticKeyboard()
+                }
                 if let active = self.pointer.activeDisplayID,
                    !self.canControl(displayID: active) {
                     self.pointer.releaseGesture()
@@ -944,9 +1411,10 @@ final class DeskClientModel: ObservableObject {
             if isMacResponsive {
                 isMacResponsive = false
                 keyboard.cancel()
+                pointer.releaseGesture()
                 dockLauncher.controlBecameUnavailable()
             }
-            return true
+            return isLinked
         case .recover:
             handleDrop(reason: "\(SessionCopy.macName(retry?.name ?? connectedName)) stopped responding.")
             return false

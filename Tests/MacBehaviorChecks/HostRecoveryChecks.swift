@@ -36,7 +36,6 @@ func runHostRecoveryChecks(_ runner: CheckRunner) async {
         let recorder = KeepAwakeRecorder()
         let gate = PreparationGate()
         let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, remoteConfiguration: checkRemoteConfiguration, localAddresses: checkLocalAddresses, loadRemoteKey: { loads += 1; return key },
-                                   saveRemoteConfiguration: { _ in },
                                    contentProvider: { await gate.waitUntilReleased(); throw CheckError.preparationAbandoned },
                                    liveSession: { available }, keepAwake: recorder.hold)
         model.start()
@@ -57,7 +56,6 @@ func runHostRecoveryChecks(_ runner: CheckRunner) async {
     await runner.check("A refused recording permission stops retrying and says what to allow") {
         var loads = 0
         let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, remoteConfiguration: checkRemoteConfiguration, localAddresses: checkLocalAddresses, loadRemoteKey: { loads += 1; return key },
-                                   saveRemoteConfiguration: { _ in },
                                    contentProvider: { throw SCStreamError(.userDeclined) }, liveSession: { available },
                                    keepAwake: KeepAwakeRecorder().hold)
         model.screenPermission = true
@@ -71,67 +69,43 @@ func runHostRecoveryChecks(_ runner: CheckRunner) async {
         model.stop()
     }
 
-    await runner.check("Unavailable source geometry retries without persisting a hosting stop") {
-        var preparations = 0
-        var saved = checkRemoteConfiguration
-        let geometryFailure = DisplayCaptureSize.Failure.invalidSourceGeometry
-        let recorder = KeepAwakeRecorder()
-        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in },
-                                   saveLANConfiguration: { _ in }, remoteConfiguration: saved,
-                                   localAddresses: checkLocalAddresses, loadRemoteKey: { key },
-                                   saveRemoteConfiguration: { saved = $0 },
-                                   contentProvider: { preparations += 1; throw geometryFailure },
-                                   inventory: { [syntheticDisplay(1)] }, liveSession: { available },
-                                   keepAwake: recorder.hold, screenCaptureAccess: { true })
-        recorder.hold.hold()
-        model.start()
-        await drainMainActor()
-        runner.expectEqual(CaptureFailure(geometryFailure).disposition, .retry,
-                           "a display can disappear after inventory but before its live pixel-width query")
-        runner.expect(!model.busy && !model.sharing && model.restartPending && model.autoRecoveryArmed,
-                      "invalid source dimensions enter the existing unattended recovery path")
-        runner.expect(!saved.sharingStopped, "temporary source loss does not persist the owner's Stop choice")
-        runner.expect(model.screenPermission, "source loss does not revoke granted recording permission")
-        runner.expect(model.status.contains("invalid capture dimensions") && model.status.hasSuffix("Retrying in 2 s."),
-                      "the retry preserves its geometry reason and initial backoff")
-        await waitUntil(seconds: 4) { preparations >= 2 }
-        await drainMainActor()
-        runner.expectEqual(preparations, 2, "the scheduled retry actually attempts capture again")
-        runner.expect(model.restartPending && model.autoRecoveryArmed && !saved.sharingStopped,
-                      "repeated source loss remains recoverable without changing saved hosting")
-        runner.expect(model.status.hasSuffix("Retrying in 4 s."), "repeated source loss uses increasing backoff")
+    await runner.check("Switching a display between 1x and Retina at the same size rebuilds capture") {
+        var backing = 1920
+        let model = CompanionModel(loadLANKey: { key }, saveLANKey: { _ in }, saveLANConfiguration: { _ in },
+                                   contentProvider: { throw CheckError.preparationAbandoned },
+                                   inventory: { [syntheticDisplay(1)] }, backingPixelWidth: { _ in backing },
+                                   liveSession: { available })
+        model.refreshInventory()
+        model.sharing = true
+        model.sessionInventory = model.displays
+        model.displayConfigurationChanged()
+        runner.expect(model.sharing, "an unrelated display notification changes nothing")
+        backing = 3840
+        model.displayConfigurationChanged()
+        runner.expect(!model.sharing, "the old low-resolution capture does not continue")
         model.stop()
-        runner.expect(!recorder.hold.isHeld && !model.restartPending, "the owner's stop still ends recovery")
     }
 
-    await runner.check("Unrepresentable capture geometry stops saved hosting without changing permission state") {
+    await runner.check("A screen shape that cannot be captured waits for the owner instead of retrying") {
         var preparations = 0
-        var saved = checkRemoteConfiguration
         let geometryFailure = DisplayCaptureSize.Failure.unrepresentableAspectRatio
         let recorder = KeepAwakeRecorder()
-        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in },
-                                   saveLANConfiguration: { _ in }, remoteConfiguration: saved,
-                                   localAddresses: checkLocalAddresses, loadRemoteKey: { key },
-                                   saveRemoteConfiguration: { saved = $0 },
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, remoteConfiguration: checkRemoteConfiguration, localAddresses: checkLocalAddresses, loadRemoteKey: { key },
                                    contentProvider: { preparations += 1; throw geometryFailure },
                                    inventory: { [syntheticDisplay(1)] }, liveSession: { available },
                                    keepAwake: recorder.hold, screenCaptureAccess: { true })
         recorder.hold.hold()
         model.start()
         await drainMainActor()
-        runner.expectEqual(CaptureFailure(geometryFailure).disposition, .invalidGeometry,
-                           "an unrepresentable positive aspect ratio has a terminal classification")
-        runner.expect(!model.busy && !model.sharing && !model.restartPending && !model.autoRecoveryArmed,
-                      "impossible geometry cannot loop through automatic capture restarts")
-        runner.expect(model.screenPermission, "a geometry rejection must not pretend permission was denied")
-        runner.expect(saved.sharingStopped, "the terminal stop survives saved-host startup")
+        runner.expectEqual(CaptureFailure(geometryFailure).disposition, .invalidGeometry, "an impossible aspect ratio is terminal")
+        runner.expectEqual(CaptureFailure(DisplayCaptureSize.Failure.invalidSourceGeometry).disposition, .retry, "a display still settling is retried")
+        runner.expect(!model.busy && !model.sharing && !model.restartPending, "impossible geometry cannot loop through automatic restarts")
+        runner.expect(model.screenPermission, "a geometry rejection must not look like a refused permission")
         runner.expect(!recorder.hold.isHeld, "a rejected capture cannot keep the Mac awake")
-        runner.expect(model.status.contains("Change the display resolution or arrangement"),
-                      "the owner gets a geometry-specific recovery action")
+        runner.expect(model.status.contains("Change the display resolution or arrangement"), "the status says what to change, got: \(model.status)")
         model.selfHealRemoteHosting(now: ProcessInfo.processInfo.systemUptime + 100)
-        model.startSavedHosting()
         await drainMainActor()
-        runner.expectEqual(preparations, 1, "self-heal and saved startup preserve the terminal stop")
+        runner.expectEqual(preparations, 1, "the self-heal backstop leaves it stopped")
         model.stop()
     }
 
@@ -139,7 +113,6 @@ func runHostRecoveryChecks(_ runner: CheckRunner) async {
         var loads = 0
         let recorder = KeepAwakeRecorder()
         let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, remoteConfiguration: checkRemoteConfiguration, localAddresses: checkLocalAddresses, loadRemoteKey: { loads += 1; return key },
-                                   saveRemoteConfiguration: { _ in },
                                    contentProvider: { throw CheckError.preparationAbandoned }, liveSession: { available },
                                    keepAwake: recorder.hold)
         recorder.hold.hold()
@@ -160,7 +133,6 @@ func runHostRecoveryChecks(_ runner: CheckRunner) async {
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
             let recorder = KeepAwakeRecorder()
             let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, remoteConfiguration: checkRemoteConfiguration, localAddresses: checkLocalAddresses, loadRemoteKey: { key },
-                                       saveRemoteConfiguration: { _ in },
                                        contentProvider: { throw CheckError.preparationAbandoned }, liveSession: { available },
                                        keepAwake: recorder.hold)
             recorder.hold.hold()
@@ -176,7 +148,7 @@ func runHostRecoveryChecks(_ runner: CheckRunner) async {
     await runner.check("A display notification that leaves the inventory unchanged keeps the session") {
         var inventory = [syntheticDisplay(1), syntheticDisplay(2)]
         let gate = PreparationGate()
-        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in }, contentProvider: { await gate.waitUntilReleased(); throw CheckError.preparationAbandoned },
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, contentProvider: { await gate.waitUntilReleased(); throw CheckError.preparationAbandoned },
                                    inventory: { inventory })
         model.start()
         NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
@@ -188,7 +160,7 @@ func runHostRecoveryChecks(_ runner: CheckRunner) async {
         runner.expect(model.status.hasPrefix("Could not start sharing"), "the original session continued, got: \(model.status)")
 
         let second = PreparationGate()
-        let restarted = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in }, contentProvider: { await second.waitUntilReleased(); throw CheckError.preparationAbandoned },
+        let restarted = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, contentProvider: { await second.waitUntilReleased(); throw CheckError.preparationAbandoned },
                                        inventory: { inventory })
         restarted.start()
         inventory[1] = syntheticDisplay(2, pointWidth: 1_280)
@@ -208,7 +180,6 @@ func runHostRecoveryChecks(_ runner: CheckRunner) async {
         let recorder = KeepAwakeRecorder()
         let gate = PreparationGate()
         let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, remoteConfiguration: checkRemoteConfiguration, localAddresses: checkLocalAddresses, loadRemoteKey: { loads += 1; return key },
-                                   saveRemoteConfiguration: { _ in },
                                    contentProvider: { await gate.waitUntilReleased(); throw CheckError.preparationAbandoned },
                                    inventory: { inventory }, liveSession: { available }, keepAwake: recorder.hold)
         model.start()
@@ -231,7 +202,6 @@ func runHostRecoveryChecks(_ runner: CheckRunner) async {
         var loads = 0
         let gate = PreparationGate()
         let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, remoteConfiguration: checkRemoteConfiguration, localAddresses: checkLocalAddresses, loadRemoteKey: { loads += 1; return key },
-                                   saveRemoteConfiguration: { _ in },
                                    contentProvider: { await gate.waitUntilReleased(); throw CheckError.preparationAbandoned },
                                    liveSession: { observed }, keepAwake: KeepAwakeRecorder().hold)
         model.start()
@@ -260,7 +230,6 @@ func runHostRecoveryChecks(_ runner: CheckRunner) async {
         var loads = 0
         let gate = PreparationGate()
         let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, remoteConfiguration: checkRemoteConfiguration, localAddresses: checkLocalAddresses, loadRemoteKey: { loads += 1; return key },
-                                   saveRemoteConfiguration: { _ in },
                                    contentProvider: { await gate.waitUntilReleased(); throw CheckError.preparationAbandoned },
                                    liveSession: { available }, keepAwake: KeepAwakeRecorder().hold)
         model.start()
@@ -332,7 +301,6 @@ func runHostRecoveryChecks(_ runner: CheckRunner) async {
         var loads = 0
         let gate = PreparationGate()
         let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, remoteConfiguration: checkRemoteConfiguration, localAddresses: checkLocalAddresses, loadRemoteKey: { loads += 1; return key },
-                                   saveRemoteConfiguration: { _ in },
                                    contentProvider: { await gate.waitUntilReleased(); throw CheckError.preparationAbandoned },
                                    inventory: { [syntheticDisplay(1)] }, liveSession: { liveReads += 1; return observed },
                                    keepAwake: KeepAwakeRecorder().hold, uptime: { clock.now })
@@ -405,7 +373,7 @@ func runHostRecoveryChecks(_ runner: CheckRunner) async {
     }
 
     await runner.check("A stall past the heartbeat window does not latch granted control off") {
-        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
+        let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in }, saveLANConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
         model.testMode = true
         model.connected = true
         model.receive(DeskMessage(kind: "heartbeat"))
@@ -423,6 +391,65 @@ func runHostRecoveryChecks(_ runner: CheckRunner) async {
         model.revoke()
         model.receive(DeskMessage(kind: "heartbeat"))
         runner.expect(!model.controlEnabled, "an owner Stop still holds")
+        model.stop()
+    }
+
+    await runner.check("Manual Start Sharing clears a stale session latch only when live OS state is available") {
+        var observed = available
+        let gate = PreparationGate()
+        defer { gate.release() }
+        let model = CompanionModel(remoteConfiguration: checkRemoteConfiguration, localAddresses: checkLocalAddresses,
+                                   loadRemoteKey: { key }, saveRemoteConfiguration: { _ in },
+                                   contentProvider: { await gate.waitUntilReleased(); throw CheckError.preparationAbandoned },
+                                   inventory: { [syntheticDisplay(1)] }, liveSession: { observed },
+                                   keepAwake: KeepAwakeRecorder().hold)
+        model.receiveSessionNotice(.locked)
+        model.receiveSessionNotice(.willSleep)
+        model.startSavedHosting()
+        runner.expect(!model.busy && model.hostSession.blocksResume, "automatic startup remains blocked by a stale latch")
+        model.start()
+        runner.expect(model.busy && !model.hostSession.blocksResume, "explicit Start Sharing clears a stale latch when live state is available")
+        model.stop()
+        observed.screenLocked = true
+        model.start()
+        runner.expect(!model.busy && model.hostSession.locked, "explicit Start Sharing still refuses while actually locked")
+        model.stop()
+    }
+
+    await runner.check("HostSessionFlags confirmation tokens expire after confirmationWindowSeconds") {
+        let locked = HostSessionObservation(onConsole: true, screenLocked: true, displaysAsleep: false)
+        var expired = HostSessionFlags()
+        expired.apply(.locked, at: 100)
+        expired.apply(.unlocked, at: 101)
+        expired.apply(locked, at: 101)
+        expired.apply(available, at: 101 + HostSessionFlags.confirmationWindowSeconds)
+        runner.expect(expired.blocksResume, "expired unlock confirmation cannot clear a latch")
+
+        var timely = HostSessionFlags()
+        timely.apply(.locked, at: 100)
+        timely.apply(.unlocked, at: 101)
+        timely.apply(locked, at: 101)
+        timely.apply(available, at: 101 + HostSessionFlags.confirmationWindowSeconds - 1)
+        runner.expect(!timely.blocksResume, "timely unlock confirmation clears the latch")
+    }
+
+    await runner.check("Missed lock detected during restartPending cancels the retry and releases keepAwake") {
+        let clock = ManualClock()
+        var observed = available
+        let recorder = KeepAwakeRecorder()
+        let model = CompanionModel(remoteConfiguration: checkRemoteConfiguration, localAddresses: { ["127.0.0.1"] },
+                                   loadRemoteKey: { key }, saveRemoteConfiguration: { _ in },
+                                   contentProvider: { throw CheckError.preparationAbandoned },
+                                   inventory: { [syntheticDisplay(1)] }, liveSession: { observed },
+                                   keepAwake: recorder.hold, uptime: { clock.now })
+        recorder.hold.hold()
+        model.start()
+        runner.expect(model.restartPending && recorder.hold.isHeld, "retry is scheduled with keepAwake held")
+        observed.screenLocked = true
+        clock.advance(by: CompanionModel.selfHealInterval)
+        model.selfHealRemoteHosting()
+        runner.expect(!model.restartPending && !recorder.hold.isHeld && model.status == CompanionModel.pausedStatus,
+                      "self-heal cancels pending retry and releases keepAwake on missed lock")
         model.stop()
     }
 }

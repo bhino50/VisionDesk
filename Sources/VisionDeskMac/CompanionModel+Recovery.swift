@@ -10,7 +10,7 @@ extension CompanionModel {
         case .stoppedByOwner:
             // The macOS screen-sharing controls are the owner's own stop. Restarting capture on
             // our own would override that choice, so this ends sharing exactly as Stop Sharing does.
-            stop(headsetNotice: HeadsetNotice.stoppedFromMacControls)
+            stopSharingByOwner(headsetNotice: HeadsetNotice.stoppedFromMacControls)
             status = "Screen sharing was stopped from the macOS screen-sharing controls. Start sharing again when you are ready."
         case .notPermitted:
             // Nothing in-process can grant this, so a retry would only repeat the refusal.
@@ -18,6 +18,7 @@ extension CompanionModel {
             screenPermission = false
             status = "Screen recording is not allowed for VisionDeskMac. Allow it in Privacy & Security → Screen & System Audio Recording, then start sharing again."
         case .invalidGeometry:
+            // The same screen would be refused every time, so wait for the owner to change it.
             let explanation = "\(failure.reason) Change the display resolution or arrangement, then start sharing again."
             stop(headsetNotice: explanation)
             status = explanation
@@ -50,7 +51,7 @@ extension CompanionModel {
         }
         refreshInventory()
         let arrangement = displays
-        guard arrangement != sessionInventory else { return }
+        guard arrangement != sessionInventory || pixelWidths(of: arrangement) != sessionPixelWidths else { return }
         let remote = persistentHostingRequested
         stop(manual: false, retainKeepAwake: remote, headsetNotice: HeadsetNotice.displaysChanged(resumes: remote))
         guard remote else {
@@ -61,9 +62,8 @@ extension CompanionModel {
             status = "Selected displays changed. Restarting sharing."
             return
         }
-        // Paused by the session rather than scheduled, so nothing is recovering to stay awake for.
         keepAwake.release()
-        status = Self.pausedStatus
+        status = hostSession.blocksResume ? Self.pausedStatus : displaySelectionUnavailableStatus
     }
 
     /// Verifies unattended hosting and restarts an available idle host that should be sharing.
@@ -91,6 +91,8 @@ extension CompanionModel {
     }
 
     func suspendRemote(at now: TimeInterval, by notice: HostSessionNotice? = nil) {
+        hidePairingKey()
+        guard canStopSharing || connected || controlEnabled else { return }
         remoteSuspended = true
         // A pending restart would only find the session paused; the wake or unlock reschedules it.
         resumeTask?.cancel(); resumeTask = nil
@@ -110,9 +112,9 @@ extension CompanionModel {
     @discardableResult
     func requireAvailableHostSession(at now: TimeInterval? = nil, suspendActive: Bool = true) -> Bool {
         let now = now ?? uptime()
-        hostSession.apply(liveSession())
+        hostSession.apply(liveSession(), at: now)
         guard !hostSession.blocksResume else {
-            if suspendActive, sharing || busy || connected { suspendRemote(at: now) }
+            if suspendActive, sharing || busy || connected || restartPending { suspendRemote(at: now) }
             return false
         }
         return true
@@ -123,7 +125,8 @@ extension CompanionModel {
     func resumeRemote() -> Int? {
         guard requireAvailableHostSession() else { return nil }
         remoteSuspended = false
-        guard persistentHostingRequested, !manuallyStopped else { return nil }
+        guard persistentHostingRequested, !manuallyStopped, !sharing, !busy,
+              !remoteConfiguration.enabled || !remoteConfiguration.sharingPaused else { return nil }
         // Wait without retrying capture when none of the selected physical screens
         // are available. Inventory notifications and self-heal re-resolve their UUIDs.
         guard arrangementSupported else {

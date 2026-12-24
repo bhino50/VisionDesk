@@ -9,6 +9,79 @@ final class MacDockLauncherTests: XCTestCase {
     private let finder = DockAppInfo(id: "finder", name: "Finder")
     private let notes = DockAppInfo(id: "notes", name: "Notes")
 
+    func testRefusedSendsReleaseLauncherAndRefreshWithoutLosingCatalog() {
+        let launcher = MacDockLauncherModel()
+        launcher.beginSession(UUID())
+        defer { launcher.endSession() }
+        launcher.canLaunch = { true }
+        launcher.canRefresh = { true }
+        launcher.receive(DeskMessage(kind: "apps", dockApps: [finder, notes]))
+        launcher.send = { _ in false }
+        launcher.launch(appID: finder.id)
+        XCTAssertFalse(launcher.isLaunching)
+        XCTAssertNil(launcher.launchingAppID)
+        XCTAssertEqual(launcher.launchSucceeded, false)
+        XCTAssertTrue(launcher.launchStatus?.contains(finder.name) == true)
+        launcher.refresh()
+        XCTAssertFalse(launcher.isRefreshing)
+        XCTAssertNotNil(launcher.refreshError)
+        XCTAssertEqual(launcher.apps, [finder, notes])
+
+        launcher.send = { _ in true }
+        launcher.launch(appID: notes.id)
+        XCTAssertTrue(launcher.isLaunching)
+        launcher.refresh()
+        XCTAssertTrue(launcher.isRefreshing)
+        XCTAssertNil(launcher.refreshError)
+        launcher.receive(DeskMessage(kind: "apps", dockApps: [notes]))
+        XCTAssertFalse(launcher.isRefreshing)
+        XCTAssertEqual(launcher.launchingAppID, notes.id)
+    }
+
+    func testSessionEndedInsideSendCannotBeReplacedByFailureState() {
+        let launcher = MacDockLauncherModel()
+        launcher.canLaunch = { true }
+        launcher.canRefresh = { true }
+        launcher.send = { [weak launcher] _ in
+            launcher?.endSession()
+            return false
+        }
+        for refresh in [true, false] {
+            launcher.beginSession(UUID())
+            launcher.receive(DeskMessage(kind: "apps", dockApps: [finder]))
+            if refresh { launcher.refresh() } else { launcher.launch(appID: finder.id) }
+            XCTAssertFalse(launcher.isAvailable)
+            XCTAssertFalse(launcher.isLaunching)
+            XCTAssertFalse(launcher.isRefreshing)
+            XCTAssertNil(launcher.refreshError)
+            XCTAssertNil(launcher.launchStatus)
+        }
+    }
+
+    func testRefreshCoalescesAndRecoversFromTimeoutWithCachedIcons() async throws {
+        let launcher = MacDockLauncherModel(timeoutNanoseconds: 80_000_000)
+        launcher.beginSession(UUID())
+        defer { launcher.endSession() }
+        launcher.canRefresh = { true }
+        var requests = 0
+        launcher.send = { _ in requests += 1; return true }
+        let app = DockAppInfo(id: "cached", name: "Cached", iconPNG: try png(size: 64))
+        launcher.receive(DeskMessage(kind: "apps", dockApps: [app]))
+        let icon = try XCTUnwrap(launcher.icons[app.id])
+        launcher.refresh()
+        launcher.refresh()
+        XCTAssertEqual(requests, 1)
+        try await Loopback.waitUntil { !launcher.isRefreshing }
+        XCTAssertNotNil(launcher.refreshError)
+        launcher.refresh()
+        launcher.receive(DeskMessage(kind: "apps", dockApps: [finder, app]))
+        XCTAssertEqual(requests, 2)
+        XCTAssertNil(launcher.refreshError)
+        XCTAssertTrue(launcher.icons[app.id] === icon)
+        try await Loopback.pause(0.15)
+        XCTAssertNil(launcher.refreshError)
+    }
+
     func testCatalogNegotiationRefreshAndLegacyHostStayInTheAuthenticatedSession() async throws {
         let session = try await Loopback.discoveredSession()
         defer { session.close() }
@@ -30,6 +103,73 @@ final class MacDockLauncherTests: XCTestCase {
         XCTAssertTrue(model.dockApps.isEmpty)
         model.receive(DeskMessage(kind: "apps", dockApps: [finder]))
         XCTAssertTrue(model.dockApps.isEmpty, "An unlinked model cannot accept a catalog.")
+    }
+
+    func testTestModeAcceptsGesturesAndStopButNeverTypingOrAppLaunches() async throws {
+        let session = try await preparedSession()
+        defer { session.close() }
+        let model = session.model, mac = session.mac
+        try await session.grantControl()
+        try await Loopback.waitUntil { model.keyboard.isSupported }
+        mac.keyboardAcknowledgements = false
+        XCTAssertTrue(model.sendText("first\nsecond", displayID: 1))
+        try await Loopback.waitUntil { mac.received.contains { $0.keyboardRequestID != nil } }
+
+        XCTAssertTrue(mac.send(DeskMessage(kind: "status", status: "Counting", controlEnabled: true, testMode: true)))
+        try await Loopback.waitUntil { model.isTestingInput }
+        XCTAssertEqual(model.connectionLabel, "Test input enabled")
+        XCTAssertEqual(model.controlSummary.action, .stopControl)
+        XCTAssertEqual(model.keyboardPendingCount, 0)
+        XCTAssertTrue(model.canControl(displayID: 1))
+        XCTAssertFalse(model.canLaunchDockApps)
+        let point = CGPoint(x: 0.4, y: 0.6)
+        model.updateGesture(token: UUID(), displayID: 1, mode: .direct,
+                            start: point, point: point, translation: .zero)
+        try await Loopback.waitUntil { mac.buttonHeld }
+        XCTAssertFalse(model.sendText("blocked", displayID: 1))
+        model.sendKey("space", displayID: 1)
+        model.launchDockApp(id: finder.id)
+        model.dockLauncher.launch(appID: finder.id)
+        XCTAssertNotNil(model.pointer.activeDisplayID, "Blocked commands must leave a test gesture alone.")
+        model.stopControl()
+        try await Loopback.waitUntil { !mac.buttonHeld && mac.received.contains { $0.kind == "stop" } }
+        XCTAssertFalse(mac.received.contains { $0.kind == "launchApp" })
+        XCTAssertEqual(mac.received.filter { $0.keyboardRequestID != nil }.compactMap(\.text), ["first"])
+        XCTAssertTrue(mac.publishStatus("Stopped", controlEnabled: false))
+        try await Loopback.waitUntil { !model.isStopPending }
+        XCTAssertTrue(model.isTestingInput, "An omitted mode does not end a test session.")
+        XCTAssertFalse(model.canResumeControl)
+        XCTAssertTrue(mac.send(DeskMessage(kind: "status", status: "Live", controlEnabled: true, testMode: false)))
+        try await Loopback.waitUntil { model.canLaunchDockApps }
+        XCTAssertFalse(model.isTestingInput)
+        XCTAssertFalse(model.hasPointerPosition(displayID: 1), "Test clicks did not move the Mac pointer.")
+        XCTAssertTrue(model.sendText("now live", displayID: 1))
+    }
+
+    func testOnlyLegacyGrantNoticesCanSubstituteForMissingInputMode() async throws {
+        let session = try await preparedSession()
+        defer { session.close() }
+        let model = session.model
+        let testing = "Test input enabled. Gestures are counted without moving the pointer."
+        let live = "Mac control enabled for all shared displays."
+        model.receive(DeskMessage(kind: "status", status: testing, controlEnabled: false))
+        XCTAssertFalse(model.isTestingInput)
+        model.receive(DeskMessage(kind: "status", status: testing, controlEnabled: true))
+        XCTAssertTrue(model.isTestingInput)
+        model.receive(DeskMessage(kind: "status", status: live, controlEnabled: true))
+        XCTAssertTrue(model.canLaunchDockApps)
+        model.launchDockApp(id: finder.id)
+        XCTAssertTrue(model.dockLauncher.isLaunching)
+        model.receive(DeskMessage(kind: "status", status: "Mode changed", testMode: true))
+        XCTAssertFalse(model.dockLauncher.isLaunching)
+        XCTAssertFalse(model.canControl, "An explicit mode switch cannot inherit the old grant.")
+        model.receive(DeskMessage(kind: "status", status: live, controlEnabled: true))
+        XCTAssertTrue(model.isTestingInput)
+        XCTAssertFalse(model.canLaunchDockApps)
+        model.disconnect()
+        XCTAssertFalse(model.isTestingInput)
+        model.receive(DeskMessage(kind: "status", status: "Stale", controlEnabled: true, testMode: true))
+        XCTAssertFalse(model.isTestingInput)
     }
 
     func testLaunchAcknowledgmentMatchesBothRequestAndAppAndReportsMacFailure() async throws {
@@ -223,6 +363,24 @@ final class MacDockLauncherTests: XCTestCase {
         XCTAssertNil(mac.received.first { $0.kind == "launchApp" }?.displayID)
         model.disconnect()
         XCTAssertFalse(model.dockLauncher.supportsPlacement)
+    }
+
+    func testSupersededRefreshTimeoutCannotFailLaterRefresh() async throws {
+        let launcher = MacDockLauncherModel(timeoutNanoseconds: 400_000_000)
+        launcher.beginSession(UUID())
+        defer { launcher.endSession() }
+        launcher.canRefresh = { true }
+        launcher.send = { _ in true }
+        launcher.receive(DeskMessage(kind: "apps", dockApps: [finder]))
+
+        launcher.refresh()
+        try await Loopback.pause(0.25)
+        launcher.receive(DeskMessage(kind: "apps", dockApps: [finder, notes]))
+        launcher.refresh()
+        try await Loopback.pause(0.2)
+
+        XCTAssertTrue(launcher.isRefreshing)
+        XCTAssertNil(launcher.refreshError)
     }
 
     private func preparedSession(linkPolicy: LinkMonitor.Policy = .standard,

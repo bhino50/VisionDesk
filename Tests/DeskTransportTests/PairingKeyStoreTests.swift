@@ -161,6 +161,13 @@ final class PairingKeyStoreTests: XCTestCase {
         XCTAssertEqual(PairingKeyStore.defaultService, "org.visiondesk.VisionDesk.pairing")
     }
 
+    func testConfiguredServiceKeepsAnEarlierInstallsPairingAndRejectsMalformedNames() {
+        XCTAssertEqual(PairingKeyStore.resolvedService("com.example.Earlier.pairing"), "com.example.Earlier.pairing")
+        for malformed: Any? in [nil, "", " ", "single", "com.example.pairing\n", "com..example", 7] {
+            XCTAssertEqual(PairingKeyStore.resolvedService(malformed), PairingKeyStore.standardService)
+        }
+    }
+
     func testSaveThenLoadReturnsTheSameRememberedKey() throws {
         let keychain = FakeKeychain()
         let store = PairingKeyStore(service: service, keychain: keychain)
@@ -195,6 +202,26 @@ final class PairingKeyStoreTests: XCTestCase {
         #else
         XCTAssertEqual(updated[kSecAttrAccessible as String] as? String, kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String)
         #endif
+    }
+
+    func testSaveRetriesUpdateOnceOnConcurrentDuplicateItem() throws {
+        let keychain = FakeKeychain()
+        keychain.failNextAddWithDuplicate = true
+        let store = PairingKeyStore(service: service, keychain: keychain)
+        let key = PairingKey.generate()
+        try store.save(key, account: account)
+        XCTAssertEqual(keychain.addAttributes.count, 1)
+        XCTAssertEqual(keychain.updateAttributes.count, 2)
+        let loaded = try XCTUnwrap(store.load(account: account))
+        XCTAssertTrue(loaded.displayValue == key.displayValue)
+
+        let rejected = FakeKeychain()
+        rejected.failNextAddWithDuplicate = true
+        rejected.statusAfterDuplicateAdd = SystemPairingKeychain.policyRejectedStatus
+        let strictStore = PairingKeyStore(service: service, keychain: rejected)
+        XCTAssertThrowsError(try strictStore.save(PairingKey.generate(), account: account)) {
+            XCTAssertEqual($0 as? PairingKeyStoreError, .untrustedItemPolicy)
+        }
     }
 
     func testSavedItemIsDeviceOnlyAndCarriesTheSecretOnlyAsItsValue() throws {
@@ -352,12 +379,22 @@ private final class FakeKeychain: PairingKeychain, @unchecked Sendable {
     var deleteCount = 0
     /// When set, every primitive reports this status instead of succeeding.
     var forcedStatus: OSStatus?
+    /// Simulates another writer inserting the account between `updateItem` and `addItem`.
+    var failNextAddWithDuplicate = false
+    /// Optional status applied immediately after `failNextAddWithDuplicate` triggers.
+    var statusAfterDuplicateAdd: OSStatus?
 
     func addItem(_ attributes: [String: Any]) -> OSStatus {
         addAttributes.append(attributes)
         if let forcedStatus { return forcedStatus }
         guard let entry = Self.entry(attributes),
               let data = attributes[kSecValueData as String] as? Data else { return errSecParam }
+        if failNextAddWithDuplicate {
+            failNextAddWithDuplicate = false
+            items[entry] = Data(repeating: 0, count: 16)
+            if let statusAfterDuplicateAdd { forcedStatus = statusAfterDuplicateAdd }
+            return errSecDuplicateItem
+        }
         guard items[entry] == nil else { return errSecDuplicateItem }
         items[entry] = data
         return errSecSuccess

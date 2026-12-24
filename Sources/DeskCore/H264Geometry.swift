@@ -8,6 +8,16 @@ public struct H264Geometry: Equatable, Sendable {
     public let codedHeight: Int
     public let visibleWidth: Int
     public let visibleHeight: Int
+    public let maximumReferenceFrames: Int
+
+    /// Reservation weight per coded pixel: 16 possible DPB slots at 4:2:0 (24 bytes/pixel)
+    /// plus two BGRA working/output surfaces (8 bytes/pixel).
+    public static let bytesPerCodedPixel = 32
+
+    /// Admission accounting, not a promise about opaque VideoToolbox RSS. Reserve all 16
+    /// possible DPB slots at 4:2:0 (24 bytes/pixel) plus two BGRA working/output surfaces
+    /// (8 bytes/pixel). Advertised reference count alone does not bound reorder buffering.
+    public var decoderReservationBytes: Int { codedWidth * codedHeight * Self.bytesPerCodedPixel }
 
     public init?(sps: Data) {
         guard (4...EncodedVideoFrame.maximumParameterSetBytes).contains(sps.count),
@@ -77,6 +87,7 @@ public struct H264Geometry: Equatable, Sendable {
               visibleH >= EncodedVideoFrame.minimumDimension else { return nil }
         codedWidth = width; codedHeight = height
         visibleWidth = visibleW; visibleHeight = visibleH
+        maximumReferenceFrames = references
     }
 
     private struct Bits {
@@ -106,5 +117,52 @@ public struct H264Geometry: Equatable, Sendable {
             guard let value = ue() else { return nil }
             return value.isMultiple(of: 2) ? -(value / 2) : (value + 1) / 2
         }
+    }
+}
+
+/// Process-wide admission for native video sessions, including sessions being created.
+/// Reservations survive until native invalidation completes. This excludes framework overhead
+/// and displayed images retained by callers, so it is not a strict process-memory limit.
+public final class H264DecoderBudget: @unchecked Sendable {
+    public static let shared = H264DecoderBudget()
+    public static let perStreamLimit = 256 * 1024 * 1024
+    // Preserves the validated two-landscape/two-portrait sharp fixture (~731 MiB accounted).
+    public static let aggregateLimit = 768 * 1024 * 1024
+    private let lock = NSLock()
+    private let limit: Int
+    private var used = 0
+
+    public init(limit: Int = H264DecoderBudget.aggregateLimit) { self.limit = max(0, limit) }
+
+    public var reservedBytes: Int {
+        lock.lock(); defer { lock.unlock() }
+        return used
+    }
+
+    public func reserve(for geometry: H264Geometry) -> Reservation? {
+        let bytes = geometry.decoderReservationBytes
+        lock.lock(); defer { lock.unlock() }
+        guard bytes > 0, bytes <= Self.perStreamLimit, bytes <= limit - used else { return nil }
+        used += bytes
+        return Reservation(owner: self, bytes: bytes)
+    }
+
+    private func release(_ bytes: Int) {
+        lock.lock(); defer { lock.unlock() }
+        used -= bytes
+    }
+
+    public final class Reservation: @unchecked Sendable {
+        private let lock = NSLock()
+        private let owner: H264DecoderBudget
+        private var bytes: Int
+        fileprivate init(owner: H264DecoderBudget, bytes: Int) { self.owner = owner; self.bytes = bytes }
+        public func release() {
+            lock.lock(); defer { lock.unlock() }
+            guard bytes != 0 else { return }
+            owner.release(bytes)
+            bytes = 0
+        }
+        deinit { release() }
     }
 }

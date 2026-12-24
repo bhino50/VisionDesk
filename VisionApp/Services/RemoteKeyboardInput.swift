@@ -14,6 +14,11 @@ struct RemoteKeyboardInput: UIViewRepresentable {
     var onCancel: () -> Void = {}
     var commands: RemoteKeyboardCommands? = nil
     var destinationID: UInt32? = nil
+    var extendedKeysEnabled = false
+    var hardwareOnly = false
+    var allowsDirectHitTesting = true
+    var onWindowFocusLost: () -> Void = {}
+    var onLocalTextChanged: (Bool) -> Void = { _ in }
 
     func makeUIView(context: Context) -> RemoteKeyboardTextView {
         let view = RemoteKeyboardTextView()
@@ -24,12 +29,20 @@ struct RemoteKeyboardInput: UIViewRepresentable {
     func updateUIView(_ view: RemoteKeyboardTextView, context: Context) {
         if view.commandRouter !== commands {
             view.commandRouter?.detach(view)
-            view.commandRouter = commands
+            commands?.attach(view)
         }
-        commands?.attach(view)
         view.configure(isEnabled: isEnabled, focusRequest: focusRequest,
                        onText: onText, onKey: onKey, onCancel: onCancel,
-                       destinationID: destinationID)
+                       destinationID: destinationID, extendedKeysEnabled: extendedKeysEnabled,
+                       hardwareOnly: hardwareOnly, allowsDirectHitTesting: allowsDirectHitTesting,
+                       onWindowFocusLost: onWindowFocusLost,
+                       onLocalTextChanged: onLocalTextChanged)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: RemoteKeyboardTextView, context: Context) -> CGSize? {
+        // Scrollable UITextViews report no intrinsic vertical size; return the proposed
+        // dimensions directly so SwiftUI does not cycle on contentSize inside a ScrollView.
+        proposal.replacingUnspecifiedDimensions(by: CGSize(width: 240, height: 120))
     }
 
     static func dismantleUIView(_ view: RemoteKeyboardTextView, coordinator: ()) {
@@ -42,11 +55,34 @@ struct RemoteKeyboardInput: UIViewRepresentable {
 /// an edit that the delivery queue has not admitted. The receiver is never retained here.
 @MainActor
 final class RemoteKeyboardCommands: ObservableObject {
+    @Published private(set) var hasUnsentText = false
     private weak var receiver: RemoteKeyboardTextView?
-    func attach(_ view: RemoteKeyboardTextView) { receiver = view }
-    func detach(_ view: RemoteKeyboardTextView) {
-        if receiver === view { receiver = nil }
+
+    func attach(_ view: RemoteKeyboardTextView) {
+        receiver?.commandRouter = nil
+        receiver = view
+        view.commandRouter = self
+        updateRetryAvailability()
     }
+
+    func detach(_ view: RemoteKeyboardTextView) {
+        guard receiver === view else { return }
+        receiver = nil
+        view.commandRouter = nil
+        updateRetryAvailability()
+    }
+
+    /// Lifecycle callbacks run during view updates. Publish only if needed, on
+    /// the next actor turn, checking the latest receiver rather than its old edit.
+    fileprivate func updateRetryAvailability() {
+        guard hasUnsentText != (receiver?.hasRejectedEdit == true) else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let available = self.receiver?.hasRejectedEdit == true
+            if self.hasUnsentText != available { self.hasUnsentText = available }
+        }
+    }
+
     func send(_ key: String) { receiver?.sendRemoteKey(key) }
     func retryRemainingText() { receiver?.retryRemainingText() }
 }
@@ -57,6 +93,14 @@ final class RemoteKeyboardCommands: ObservableObject {
 @MainActor
 class RemoteKeyboardTextView: UITextView, UITextViewDelegate {
     weak var commandRouter: RemoteKeyboardCommands?
+    /// Rejects pointer/touch hit testing while keeping `isUserInteractionEnabled` true so a
+    /// collapsed physical-keyboard receiver can remain first responder in the key window.
+    var allowsDirectHitTesting = true
+    fileprivate private(set) var hasRejectedEdit = false {
+        didSet {
+            if oldValue != hasRejectedEdit { commandRouter?.updateRetryAvailability() }
+        }
+    }
     private var inputIsEnabled = false
     private var inputHasEnded = false
     private var focusRequest: UUID?
@@ -67,6 +111,14 @@ class RemoteKeyboardTextView: UITextView, UITextViewDelegate {
     private var onText: ((String) -> Bool)?
     private var onKey: ((String) -> Void)?
     private var onCancel: (() -> Void)?
+    private var onWindowFocusLost: (() -> Void)?
+    private var onLocalTextChanged: ((Bool) -> Void)?
+    private var extendedKeysEnabled = false
+    private var hardwareOnly = false
+    private var consumedForwardDeletePresses: Set<UIPress> = []
+    private var forwardDeleteGeneration = UUID()
+    private var forwardDeleteRepeat: Task<Void, Never>?
+    private var forwardDeleteIsHeld = false
     private let placeholder = UILabel()
 
     private static let commands: [(input: String, modifiers: UIKeyModifierFlags, key: String)] = [
@@ -78,11 +130,36 @@ class RemoteKeyboardTextView: UITextView, UITextViewDelegate {
         ("z", [.command, .shift], "cmd+shift+z"), (" ", .command, "cmd+space")
     ]
 
+    private static let extendedCommands: [(input: String, modifiers: UIKeyModifierFlags, key: String)] = {
+        var values: [(String, UIKeyModifierFlags, String)] = [
+            ("x", .command, "cmd+x"), ("s", .command, "cmd+s"), ("f", .command, "cmd+f"),
+            ("\t", .shift, "shift+tab"),
+            (UIKeyCommand.inputHome, [], "home"), (UIKeyCommand.inputEnd, [], "end"),
+            (UIKeyCommand.inputPageUp, [], "pageUp"), (UIKeyCommand.inputPageDown, [], "pageDown"),
+            ("\u{8}", .alternate, "option+backspace"), ("\u{8}", .command, "cmd+backspace")
+        ]
+        let arrows = [(UIKeyCommand.inputLeftArrow, "left"), (UIKeyCommand.inputRightArrow, "right"),
+                      (UIKeyCommand.inputUpArrow, "up"), (UIKeyCommand.inputDownArrow, "down")]
+        let modifiers: [(UIKeyModifierFlags, String)] = [
+            (.shift, "shift+"), (.alternate, "option+"), ([.alternate, .shift], "option+shift+"),
+            (.command, "cmd+"), ([.command, .shift], "cmd+shift+")
+        ]
+        for (input, key) in arrows {
+            for (flags, prefix) in modifiers { values.append((input, flags, prefix + key)) }
+        }
+        return values
+    }()
+
+    private var availableCommands: [(input: String, modifiers: UIKeyModifierFlags, key: String)] {
+        Self.commands + (extendedKeysEnabled ? Self.extendedCommands : [])
+    }
+
     init() {
         super.init(frame: .zero, textContainer: nil)
         delegate = self
         isEditable = false
-        isScrollEnabled = false
+        isScrollEnabled = true
+        contentInsetAdjustmentBehavior = .never
         borderStyle = .roundedRect
         font = .preferredFont(forTextStyle: .body)
         textColor = .label
@@ -105,15 +182,19 @@ class RemoteKeyboardTextView: UITextView, UITextViewDelegate {
 
         placeholder.text = "Type directly on your Mac"
         placeholder.font = font
+        placeholder.adjustsFontForContentSizeCategory = true
         placeholder.textColor = .secondaryLabel
         placeholder.numberOfLines = 0
         placeholder.isAccessibilityElement = false
         placeholder.isUserInteractionEnabled = false
         placeholder.translatesAutoresizingMaskIntoConstraints = false
         addSubview(placeholder)
+        let trailing = placeholder.trailingAnchor.constraint(equalTo: frameLayoutGuide.trailingAnchor, constant: -12)
+        // Avoid unsatisfiable constraints when collapsed to a 1×1 physical-keyboard sink.
+        trailing.priority = .defaultHigh
         NSLayoutConstraint.activate([
             placeholder.leadingAnchor.constraint(equalTo: frameLayoutGuide.leadingAnchor, constant: 12),
-            placeholder.trailingAnchor.constraint(equalTo: frameLayoutGuide.trailingAnchor, constant: -12),
+            trailing,
             placeholder.topAnchor.constraint(equalTo: frameLayoutGuide.topAnchor, constant: 12)
         ])
 
@@ -127,11 +208,16 @@ class RemoteKeyboardTextView: UITextView, UITextViewDelegate {
 
     func configure(isEnabled: Bool, focusRequest: UUID,
                    onText: @escaping (String) -> Bool, onKey: @escaping (String) -> Void,
-                   onCancel: @escaping () -> Void = {}, destinationID: UInt32? = nil) {
+                   onCancel: @escaping () -> Void = {}, destinationID: UInt32? = nil,
+                   extendedKeysEnabled: Bool = false, hardwareOnly: Bool = false,
+                   allowsDirectHitTesting: Bool = true,
+                   onWindowFocusLost: @escaping () -> Void = {},
+                   onLocalTextChanged: @escaping (Bool) -> Void = { _ in }) {
         guard !inputHasEnded else { return }
         let destinationChanged = self.destinationID != destinationID
         let refocusing = self.focusRequest != nil && self.focusRequest != focusRequest
         if destinationChanged || refocusing {
+            stopForwardDeleteRepeat()
             pendingFocus?.cancel()
             pendingFocus = nil
             // Refocusing the same explicit destination must not erase a committed edit that
@@ -147,12 +233,27 @@ class RemoteKeyboardTextView: UITextView, UITextViewDelegate {
         self.onText = onText
         self.onKey = onKey
         self.onCancel = onCancel
+        self.onWindowFocusLost = onWindowFocusLost
+        self.onLocalTextChanged = onLocalTextChanged
+        self.extendedKeysEnabled = extendedKeysEnabled
+        if !isEnabled || !extendedKeysEnabled { stopForwardDeleteRepeat() }
+        if self.hardwareOnly != hardwareOnly {
+            self.hardwareOnly = hardwareOnly
+            // A physical receiver must never summon the software keyboard when Bluetooth
+            // disconnects. Unicode/IME handling still belongs to this native UITextView.
+            inputView = hardwareOnly ? UIView(frame: .zero) : nil
+            if isFirstResponder { reloadInputViews() }
+        }
+        self.allowsDirectHitTesting = allowsDirectHitTesting
+        let expectedPlaceholder = hardwareOnly ? "Physical keyboard ready" : "Type directly on your Mac"
+        if placeholder.text != expectedPlaceholder { placeholder.text = expectedPlaceholder }
+        if !isScrollEnabled { isScrollEnabled = true }
         // UIKit may resign automatically when editability changes. Capture the active
         // keyboard before that mutation so a forced interruption retains its intent.
         let wasFirstResponder = isFirstResponder
         if inputIsEnabled && !isEnabled { self.onCancel?() }
         inputIsEnabled = isEnabled
-        isEditable = isEnabled
+        if isEditable != isEnabled { isEditable = isEnabled }
         if isEnabled {
             scheduleFocusIfNeeded()
         } else {
@@ -178,17 +279,38 @@ class RemoteKeyboardTextView: UITextView, UITextViewDelegate {
         pendingFocus = nil
         if isFirstResponder { _ = resignFirstResponder() }
         cancelComposition()
-        isEditable = false
+        consumedForwardDeletePresses.removeAll()
+        if isEditable { isEditable = false }
         onText = nil
         onKey = nil
         onCancel = nil
+        onWindowFocusLost = nil
+        onLocalTextChanged = nil
         NotificationCenter.default.removeObserver(self)
     }
 
     override func resignFirstResponder() -> Bool {
+        let hadMarked = markedTextRange != nil
+        let wasHardwareEnabled = hardwareOnly && inputIsEnabled
+        mutationDepth += 1
         let resigned = super.resignFirstResponder()
-        if resigned { onCancel?() }
+        mutationDepth -= 1
+        if resigned {
+            // Disable hardware routing before `isEditable` / `onWindowFocusLost` so a
+            // follow-up `windowResignedKey` or nested resign cannot double-retire.
+            if wasHardwareEnabled { inputIsEnabled = false }
+            if hadMarked { cancelComposition() } else { stopForwardDeleteRepeat() }
+            onCancel?()
+            if wasHardwareEnabled {
+                if isEditable { isEditable = false }
+                onWindowFocusLost?()
+            }
+        }
         return resigned
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        allowsDirectHitTesting && super.point(inside: point, with: event)
     }
 
     override var canBecomeFirstResponder: Bool {
@@ -216,8 +338,14 @@ class RemoteKeyboardTextView: UITextView, UITextViewDelegate {
     @objc private func windowResignedKey(_ notification: Notification) {
         guard let changedWindow = notification.object as? UIWindow,
               changedWindow === window else { return }
+        let lostHardwareFocus = hardwareOnly && inputIsEnabled
+        if lostHardwareFocus { inputIsEnabled = false }
         onCancel?()
         cancelComposition()
+        if lostHardwareFocus {
+            isEditable = false
+            onWindowFocusLost?()
+        }
     }
 
     private func scheduleFocusIfNeeded() {
@@ -251,6 +379,7 @@ class RemoteKeyboardTextView: UITextView, UITextViewDelegate {
 
     override func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
         guard inputIsEnabled, !inputHasEnded else { return }
+        if markedText != nil { stopForwardDeleteRepeat() }
         mutationDepth += 1
         super.setMarkedText(markedText, selectedRange: selectedRange)
         mutationDepth -= 1
@@ -294,6 +423,90 @@ class RemoteKeyboardTextView: UITextView, UITextViewDelegate {
 
     func textViewDidChange(_ textView: UITextView) { forwardCommittedText() }
 
+    // UIKit's inputDelete string is Backspace on visionOS. Use the unambiguous physical
+    // HID code only for Forward Delete; all characters, Backspace and IME input still
+    // pass through UITextInput. A press claimed at began stays ours through end/cancel,
+    // even if control or composition changes before its matching release arrives.
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        var unhandled = presses
+        for press in presses {
+            if consumedForwardDeletePresses.contains(press) {
+                unhandled.remove(press)
+            } else if let key = press.key, key.keyCode == .keyboardDeleteForward,
+                      key.modifierFlags.intersection([.shift, .control, .alternate, .command]).isEmpty,
+                      canSendHeldForwardDelete {
+                let startsPhysicalPress = consumedForwardDeletePresses.isEmpty
+                consumedForwardDeletePresses.insert(press)
+                unhandled.remove(press)
+                if startsPhysicalPress { beginForwardDelete() }
+            }
+        }
+        if !unhandled.isEmpty { super.pressesBegan(unhandled, with: event) }
+    }
+
+    override func pressesChanged(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let unhandled = presses.subtracting(consumedForwardDeletePresses)
+        if !unhandled.isEmpty { super.pressesChanged(unhandled, with: event) }
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let unhandled = finishForwardDeletePresses(presses)
+        if !unhandled.isEmpty { super.pressesEnded(unhandled, with: event) }
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let unhandled = finishForwardDeletePresses(presses)
+        if !unhandled.isEmpty { super.pressesCancelled(unhandled, with: event) }
+    }
+
+    private var canSendHeldForwardDelete: Bool {
+        inputIsEnabled && !inputHasEnded && extendedKeysEnabled && markedTextRange == nil
+            && isFirstResponder && window?.isKeyWindow == true
+    }
+
+    private func finishForwardDeletePresses(_ presses: Set<UIPress>) -> Set<UIPress> {
+        let consumed = presses.intersection(consumedForwardDeletePresses)
+        let unhandled = presses.subtracting(consumed)
+        consumedForwardDeletePresses.subtract(consumed)
+        if !consumed.isEmpty { stopForwardDeleteRepeat() }
+        return unhandled
+    }
+
+    private func beginForwardDelete() {
+        forwardDeleteIsHeld = true
+        let generation = forwardDeleteGeneration
+        sendRemoteKey("delete")
+        guard generation == forwardDeleteGeneration, canSendHeldForwardDelete else { return }
+        // Raw press callbacks do not provide text-system key repetition. One bounded repeat
+        // task owns the held special key; additional began/changed callbacks cannot double it.
+        forwardDeleteRepeat = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            for _ in 0..<600 {
+                guard !Task.isCancelled, self?.repeatForwardDelete(generation: generation) == true else { return }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            if self?.forwardDeleteGeneration == generation { self?.stopForwardDeleteRepeat() }
+        }
+    }
+
+    private func repeatForwardDelete(generation: UUID) -> Bool {
+        guard generation == forwardDeleteGeneration, forwardDeleteIsHeld, canSendHeldForwardDelete else { return false }
+        // A rejected local edit must remain recoverable; holding Delete cannot periodically
+        // reattempt and then erase it when queue admission later becomes available.
+        guard (text ?? "").isEmpty else { return false }
+        sendRemoteKey("delete")
+        return generation == forwardDeleteGeneration && canSendHeldForwardDelete
+    }
+
+    private func stopForwardDeleteRepeat() {
+        forwardDeleteGeneration = UUID()
+        forwardDeleteIsHeld = false
+        forwardDeleteRepeat?.cancel()
+        forwardDeleteRepeat = nil
+        // Keep consumed press identities until their release so UIKit never receives an
+        // unmatched key-up after a scene/permission/IME boundary cancels the timer.
+    }
+
     private func forwardCommittedText() {
         updatePlaceholder()
         guard mutationDepth == 0, inputIsEnabled, !inputHasEnded,
@@ -303,19 +516,26 @@ class RemoteKeyboardTextView: UITextView, UITextViewDelegate {
         mutationDepth += 1
         let accepted = onText?(committed) == true
         mutationDepth -= 1
-        if accepted { clearLocalText() }
+        if accepted {
+            clearLocalText()
+        } else {
+            hasRejectedEdit = !(text ?? "").isEmpty && markedTextRange == nil
+        }
     }
 
-    /// An explicit button action, never called from a SwiftUI view-update callback.
-    /// Only the locally retained, not-yet-admitted edit is eligible for another attempt.
-    func retryRemainingText() { forwardCommittedText() }
+    /// Only a never-admitted edit is eligible for another attempt. An in-flight
+    /// operation with an uncertain outcome must never be retried by this button.
+    func retryRemainingText() {
+        guard hasRejectedEdit else { return }
+        forwardCommittedText()
+    }
 
     override var keyCommands: [UIKeyCommand]? {
         guard inputIsEnabled, !inputHasEnded else { return [] }
         // Candidate selection keys belong to the input method until it commits. Return and
         // Backspace always use UIKit's text-input path, avoiding duplicate hardware input.
         guard markedTextRange == nil else { return super.keyCommands }
-        return Self.commands.map { definition in
+        return availableCommands.map { definition in
             let command = UIKeyCommand(title: definition.key, action: #selector(relayCommand(_:)),
                                        input: definition.input, modifierFlags: definition.modifiers,
                                        propertyList: definition.key)
@@ -333,7 +553,7 @@ class RemoteKeyboardTextView: UITextView, UITextViewDelegate {
 
     @objc private func relayCommand(_ command: UIKeyCommand) {
         guard inputIsEnabled, !inputHasEnded, markedTextRange == nil,
-              let definition = Self.commands.first(where: {
+              let definition = availableCommands.first(where: {
                   $0.input == command.input && $0.modifiers == command.modifierFlags
               }) else { return }
         sendRemoteKey(definition.key)
@@ -345,7 +565,8 @@ class RemoteKeyboardTextView: UITextView, UITextViewDelegate {
         // exactly like UIKit's physical and software text-input paths.
         if key == "backspace" { deleteBackward(); return }
         if key == "return" { insertText("\n"); return }
-        guard markedTextRange == nil, Self.commands.contains(where: { $0.key == key }) else { return }
+        guard markedTextRange == nil,
+              availableCommands.contains(where: { $0.key == key }) || (extendedKeysEnabled && key == "delete") else { return }
         let destination = focusRequest
         forwardCommittedText()
         guard inputIsEnabled, !inputHasEnded, focusRequest == destination,
@@ -354,6 +575,7 @@ class RemoteKeyboardTextView: UITextView, UITextViewDelegate {
     }
 
     private func cancelComposition() {
+        stopForwardDeleteRepeat()
         mutationDepth += 1
         super.unmarkText()
         text = ""
@@ -368,5 +590,10 @@ class RemoteKeyboardTextView: UITextView, UITextViewDelegate {
         updatePlaceholder()
     }
 
-    private func updatePlaceholder() { placeholder.isHidden = !(text ?? "").isEmpty }
+    private func updatePlaceholder() {
+        let hasText = !(text ?? "").isEmpty
+        placeholder.isHidden = hasText
+        if !hasText || markedTextRange != nil { hasRejectedEdit = false }
+        onLocalTextChanged?(hasText)
+    }
 }

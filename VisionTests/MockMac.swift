@@ -24,6 +24,9 @@ final class MockMac {
 
     /// Every message received from the client, in arrival order.
     private(set) var received: [DeskMessage] = []
+    /// Timestamp input where the production transport handed it to this peer,
+    /// independent of how often the XCTest assertion polls.
+    var onInputArrival: (() -> Void)?
     /// The same messages, each with the session it arrived in: 1 for the first client that
     /// completed the handshake, 2 for the next on the same listener, and so on.
     private(set) var log: [(session: Int, message: DeskMessage)] = []
@@ -93,6 +96,7 @@ final class MockMac {
                 if message.kind == "input", let request = message.keyboardRequestID, self.keyboardAcknowledgements {
                     connection.send(DeskMessage(kind: "keyboardResult", keyboardRequestID: request, keyboardResult: "posted"))
                 }
+                if message.kind == "input" { self.onInputArrival?() }
                 self.received.append(message)
                 self.log.append((session, message))
                 if message.kind == "input", message.action == "leftDown" { self.buttonHeld = true }

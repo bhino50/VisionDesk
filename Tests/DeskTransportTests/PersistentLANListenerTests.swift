@@ -13,6 +13,14 @@ import XCTest
 final class PersistentLANListenerTests: XCTestCase {
     private let serviceType = "_visiondesk._tcp"
 
+    func testServiceNameRemainsNonemptyAndFitsOneBonjourLabel() {
+        XCTAssertEqual(DeskServer.serviceName(" \n\t"), "VisionDesk Mac")
+        XCTAssertEqual(DeskServer.serviceName("e" + String(repeating: "\u{301}", count: 40)), "VisionDesk Mac")
+        XCTAssertEqual(DeskServer.serviceName("  My Mac \n"), "My Mac")
+        XCTAssertEqual(DeskServer.serviceName(String(repeating: "🖥", count: 17)),
+                       String(repeating: "🖥", count: 15))
+    }
+
     // MARK: - Admission rules
 
     func testACGNATListenerTakesOneHandshakePerPrivatePeerAndNoPublicSources() {
@@ -75,6 +83,26 @@ final class PersistentLANListenerTests: XCTestCase {
         for host in ["128.0.0.1", "192.168.1.20", "::2", "100.64.0.1"] {
             XCTAssertFalse(HandshakeAdmission.isLoopback(host), host)
         }
+    }
+
+    func testIPv4MappedLoopbackAndSourceCanonicalization() {
+        for host in ["::ffff:127.0.0.1", "::ffff:7f00:1", "[::FFFF:127.0.0.2]"] {
+            XCTAssertTrue(HandshakeAdmission.isLoopback(host), host)
+        }
+        for host in ["::ffff:0.0.0.0", "::ffff:10.0.0.1"] {
+            XCTAssertFalse(HandshakeAdmission.isLoopback(host), host)
+        }
+        let advertised = HandshakeAdmission(bindHost: nil, loopbackOnly: false)
+        XCTAssertFalse(advertised.admits(peerHost: "::ffff:192.168.1.5", pendingHosts: ["192.168.1.5"]))
+        XCTAssertFalse(advertised.admits(peerHost: "192.168.1.5", pendingHosts: ["::ffff:c0a8:105"]))
+        XCTAssertTrue(advertised.admits(peerHost: "::ffff:192.168.1.6", pendingHosts: ["192.168.1.5"]))
+
+        let privateBound = HandshakeAdmission(bindHost: "100.64.0.1", loopbackOnly: false)
+        XCTAssertFalse(privateBound.admits(peerHost: "::ffff:100.64.0.2", pendingHosts: []))
+        XCTAssertFalse(privateBound.admits(peerHost: "::ffff:10.24.0.8", pendingHosts: []))
+        XCTAssertFalse(privateBound.admits(peerHost: "fe80::1%en0", pendingHosts: []))
+        XCTAssertFalse(advertised.admits(peerHost: "fe80::1%en0", pendingHosts: ["fe80::1%en0"]))
+        XCTAssertTrue(advertised.admits(peerHost: "fe80::1%en0", pendingHosts: ["fe80:f::1"]))
     }
 
     func testSourcesAreNamedTheWayPendingHandshakesNameThem() {

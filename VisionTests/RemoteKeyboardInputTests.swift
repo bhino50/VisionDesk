@@ -218,6 +218,70 @@ final class RemoteKeyboardInputTests: XCTestCase {
         XCTAssertFalse(recorder.events.contains(.key("return")))
     }
 
+    func testSameDisplayRefocusKeepsRejectedTextAndExplicitRetrySendsExactlyOnce() async {
+        let view = RemoteKeyboardTextView(), commands = RemoteKeyboardCommands()
+        commands.attach(view)
+        defer { view.endInputSession() }
+        var accepted: [String] = []
+        var busy = true
+        func focus(_ id: UInt32) {
+            view.configure(isEnabled: true, focusRequest: UUID(), onText: {
+                guard !busy else { return false }
+                accepted.append($0)
+                return true
+            }, onKey: { _ in }, destinationID: id)
+        }
+        focus(1)
+        view.insertText("rejected edit")
+        await settleActor()
+        XCTAssertTrue(commands.hasUnsentText)
+        focus(1)
+        XCTAssertEqual(view.text, "rejected edit")
+        busy = false
+        commands.retryRemainingText()
+        commands.retryRemainingText()
+        await settleActor()
+        XCTAssertFalse(commands.hasUnsentText)
+        XCTAssertEqual(accepted, ["rejected edit"])
+        busy = true
+        view.insertText("old destination")
+        focus(2)
+        busy = false
+        commands.retryRemainingText()
+        await settleActor()
+        XCTAssertFalse(commands.hasUnsentText)
+        XCTAssertEqual(view.text, "")
+        XCTAssertEqual(accepted, ["rejected edit"])
+    }
+
+    func testDisableAndDetachDoNotOfferRetryForOldOrProvisionalText() async {
+        let view = RemoteKeyboardTextView(), commands = RemoteKeyboardCommands()
+        commands.attach(view)
+        defer { view.endInputSession() }
+        let token = UUID()
+        func configure(_ active: Bool) {
+            view.configure(isEnabled: active, focusRequest: token, onText: { _ in false },
+                           onKey: { _ in }, destinationID: 1)
+        }
+        configure(true)
+        view.setMarkedText("draft", selectedRange: NSRange(location: 5, length: 0))
+        await settleActor()
+        XCTAssertFalse(commands.hasUnsentText)
+        view.unmarkText()
+        await settleActor()
+        XCTAssertTrue(commands.hasUnsentText)
+        configure(false)
+        await settleActor()
+        XCTAssertFalse(commands.hasUnsentText)
+        configure(true)
+        view.insertText("old")
+        await settleActor()
+        XCTAssertTrue(commands.hasUnsentText)
+        commands.detach(view)
+        await settleActor()
+        XCTAssertFalse(commands.hasUnsentText)
+    }
+
     func testHardwareCommandCannotOvertakeRejectedTextAndFlushesItFirst() throws {
         let recorder = Recorder()
         recorder.acceptsText = false
@@ -428,6 +492,256 @@ final class RemoteKeyboardInputTests: XCTestCase {
         XCTAssertEqual(recorder.events, [.text("live 🙂"), .key("backspace"), .text("\n")])
         configure(view, recorder: recorder, isEnabled: false, focusRequest: token)
         XCTAssertFalse(view.isFirstResponder, "Control loss must dismiss the real native keyboard receiver.")
+    }
+
+    func testPhysicalReceiverSuppressesSoftwareKeyboardAndKeepsRejectedTextVisible() {
+        let view = RemoteKeyboardTextView()
+        var accepted = false
+        var sent: [String] = []
+        var localPresence: [Bool] = []
+        view.configure(isEnabled: true, focusRequest: UUID(),
+                       onText: { sent.append($0); return accepted }, onKey: { _ in },
+                       destinationID: 1, hardwareOnly: true,
+                       onLocalTextChanged: { localPresence.append($0) })
+        XCTAssertNotNil(view.inputView, "The physical receiver must not request the system keyboard.")
+        XCTAssertTrue(view.isScrollEnabled, "Long rejected edits remain readable in the inline field.")
+        view.insertText("retained physical text")
+        XCTAssertEqual(view.text, "retained physical text")
+        XCTAssertEqual(localPresence.last, true)
+        accepted = true
+        view.retryRemainingText()
+        XCTAssertEqual(sent, ["retained physical text", "retained physical text"])
+        XCTAssertEqual(view.text, "")
+        XCTAssertEqual(localPresence.last, false)
+        view.endInputSession()
+    }
+
+    func testPhysicalWindowLossDisablesInputAndReportsOnlyItsOwnWindow() {
+        let view = FocusProbe()
+        var retired = 0
+        var sent: [String] = []
+        view.configure(isEnabled: true, focusRequest: UUID(),
+                       onText: { sent.append($0); return true }, onKey: { _ in },
+                       destinationID: 1, hardwareOnly: true,
+                       onWindowFocusLost: { retired += 1 })
+        NotificationCenter.default.post(name: UIWindow.didResignKeyNotification, object: UIWindow())
+        XCTAssertEqual(retired, 0)
+        view.setMarkedText("pending", selectedRange: NSRange(location: 7, length: 0))
+        NotificationCenter.default.post(name: UIWindow.didResignKeyNotification, object: view.probeWindow)
+        XCTAssertEqual(retired, 1)
+        view.unmarkText()
+        view.insertText("late")
+        XCTAssertTrue(sent.isEmpty)
+        XCTAssertFalse(view.canBecomeFirstResponder)
+        XCTAssertEqual(view.text, "")
+        view.endInputSession()
+    }
+
+    func testExpandedNativeCommandsAreNegotiatedAndPreserveTextOrderingAndComposition() throws {
+        let recorder = Recorder()
+        let view = makeView(recorder)
+        XCTAssertFalse(view.keyCommands?.contains { $0.propertyList as? String == "cmd+x" } ?? true)
+        view.configure(isEnabled: true, focusRequest: UUID(),
+                       onText: { recorder.events.append(.text($0)); return recorder.acceptsText },
+                       onKey: { recorder.events.append(.key($0)) }, destinationID: 1,
+                       extendedKeysEnabled: true, hardwareOnly: true)
+        let commands = try XCTUnwrap(view.keyCommands)
+        let names = Set(commands.compactMap { $0.propertyList as? String })
+        XCTAssertTrue(DeskMessage.extendedKeys.subtracting(["delete"]).isSubset(of: names))
+        XCTAssertEqual(names.count, commands.count, "Every gesture has one canonical command.")
+        let command = try XCTUnwrap(commands.first { $0.propertyList as? String == "option+shift+left" })
+        let action = try XCTUnwrap(command.action)
+        recorder.acceptsText = false
+        view.insertText("held")
+        _ = view.perform(action, with: command)
+        XCTAssertFalse(recorder.events.contains(.key("option+shift+left")))
+        recorder.acceptsText = true
+        recorder.events.removeAll()
+        _ = view.perform(action, with: command)
+        XCTAssertEqual(recorder.events, [.text("held"), .key("option+shift+left")])
+        recorder.events.removeAll()
+        view.setMarkedText("candidate", selectedRange: NSRange(location: 9, length: 0))
+        _ = view.perform(action, with: command)
+        XCTAssertTrue(recorder.events.isEmpty, "Modified arrows cannot escape an input method's active composition.")
+        view.endInputSession()
+    }
+
+    func testPhysicalForwardDeleteAndBackspaceRemainDifferentOperations() {
+        let recorder = Recorder()
+        let view = makePhysicalProbe(recorder)
+        XCTAssertFalse(view.keyCommands?.contains { $0.input == UIKeyCommand.inputDelete && $0.modifierFlags.isEmpty } ?? true,
+                       "The UIKit Delete input string is Backspace and cannot be bound to forward delete.")
+        let press = ForwardDeletePress(physicalKey: ForwardDeleteKey())
+        view.pressesBegan([press], with: nil)
+        view.pressesBegan([press], with: nil)
+        view.pressesChanged([press], with: nil)
+        XCTAssertEqual(recorder.events, [.key("delete")], "A claimed raw key must not also run UIKit text input or repeat callbacks.")
+        view.pressesEnded([press], with: nil)
+        view.deleteBackward()
+        XCTAssertEqual(recorder.events, [.key("delete"), .key("backspace")])
+        view.endInputSession()
+    }
+
+    func testHeldForwardDeleteRepeatsAndStopsOnMatchingRelease() async throws {
+        let recorder = Recorder()
+        let view = makePhysicalProbe(recorder)
+        let press = ForwardDeletePress(physicalKey: ForwardDeleteKey())
+        view.pressesBegan([press], with: nil)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while recorder.events.count < 2 && ContinuousClock.now < deadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertGreaterThanOrEqual(recorder.events.count, 2, "Held forward delete has bounded native-receiver repetition.")
+        XCTAssertTrue(recorder.events.allSatisfy { $0 == .key("delete") })
+        view.pressesEnded([press], with: nil)
+        let count = recorder.events.count
+        try await Task.sleep(nanoseconds: 140_000_000)
+        XCTAssertEqual(recorder.events.count, count, "Release cancels all future repetitions.")
+        view.endInputSession()
+    }
+
+    func testForwardDeleteCancellationRetainsPressOwnershipAcrossCompositionAndDisable() async throws {
+        let recorder = Recorder()
+        let view = makePhysicalProbe(recorder)
+        let press = ForwardDeletePress(physicalKey: ForwardDeleteKey())
+        view.pressesBegan([press], with: nil)
+        view.setMarkedText("candidate", selectedRange: NSRange(location: 9, length: 0))
+        view.pressesChanged([press], with: nil)
+        view.pressesCancelled([press], with: nil)
+        try await Task.sleep(nanoseconds: 450_000_000)
+        XCTAssertEqual(recorder.events, [.key("delete")], "An owned cancelled press cannot escape into the input method or keep repeating.")
+        view.configure(isEnabled: false, focusRequest: UUID(), onText: { _ in false }, onKey: { _ in }, extendedKeysEnabled: true)
+        XCTAssertEqual(view.text, "")
+        view.endInputSession()
+    }
+
+    func testForwardDeleteFocusLossCannotRepeatOrResumeWithFreshConfiguration() async throws {
+        let recorder = Recorder()
+        let view = makePhysicalProbe(recorder)
+        let press = ForwardDeletePress(physicalKey: ForwardDeleteKey())
+        view.pressesBegan([press], with: nil)
+        NotificationCenter.default.post(name: UIWindow.didResignKeyNotification, object: view.probeWindow)
+        view.configure(isEnabled: true, focusRequest: UUID(),
+                       onText: { _ in true }, onKey: { recorder.events.append(.key($0)) },
+                       destinationID: 1, extendedKeysEnabled: true, hardwareOnly: true)
+        view.pressesBegan([press], with: nil)
+        try await Task.sleep(nanoseconds: 450_000_000)
+        XCTAssertEqual(recorder.events, [.key("delete")], "A held key from retired ownership cannot restart on a focus update.")
+        view.pressesEnded([press], with: nil)
+        view.endInputSession()
+    }
+
+    func testResignFirstResponderDiscardsMarkedTextWithoutSending() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive })
+        let previousKeyWindow = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        window.rootViewController = controller
+        let view = RemoteKeyboardTextView()
+        view.frame = CGRect(x: 20, y: 20, width: 400, height: 92)
+        controller.view.addSubview(view)
+        let recorder = Recorder()
+        defer {
+            view.endInputSession()
+            view.removeFromSuperview()
+            window.isHidden = true
+            previousKeyWindow?.makeKey()
+        }
+        configure(view, recorder: recorder)
+        window.makeKeyAndVisible()
+        for _ in 0..<30 {
+            if view.isFirstResponder { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(view.isFirstResponder)
+        view.setMarkedText("にほん", selectedRange: NSRange(location: 3, length: 0))
+        XCTAssertNotNil(view.markedTextRange)
+        XCTAssertTrue(view.resignFirstResponder())
+        XCTAssertTrue(recorder.events.isEmpty, "Resigning first responder must not transmit uncommitted marked text.")
+        XCTAssertEqual(view.text, "")
+        XCTAssertTrue(view.isEditable, "An open sheet receiver remains editable after dismissing the keyboard.")
+    }
+
+    func testHardwareResignFirstResponderRetiresFocusOnce() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive })
+        let previousKeyWindow = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        let controller = UIViewController()
+        window.rootViewController = controller
+        let view = RemoteKeyboardTextView()
+        view.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+        controller.view.addSubview(view)
+        var lost = 0
+        defer {
+            view.endInputSession()
+            view.removeFromSuperview()
+            window.isHidden = true
+            previousKeyWindow?.makeKey()
+        }
+        view.configure(isEnabled: true, focusRequest: UUID(), onText: { _ in true }, onKey: { _ in },
+                       destinationID: 1, hardwareOnly: true, allowsDirectHitTesting: false,
+                       onWindowFocusLost: { lost += 1 })
+        window.makeKeyAndVisible()
+        XCTAssertFalse(view.point(inside: .zero, with: nil), "Collapsed physical receiver must ignore hit testing.")
+        for _ in 0..<30 {
+            if view.isFirstResponder { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(view.isFirstResponder)
+        XCTAssertTrue(view.resignFirstResponder())
+        XCTAssertEqual(lost, 1)
+        XCTAssertFalse(view.isEditable)
+        XCTAssertFalse(view.canBecomeFirstResponder)
+        NotificationCenter.default.post(name: UIWindow.didResignKeyNotification, object: window)
+        view.endInputSession()
+        XCTAssertEqual(lost, 1, "Follow-up key-window loss and teardown must not double-retire hardware focus.")
+    }
+
+    private func makePhysicalProbe(_ recorder: Recorder) -> FocusProbe {
+        let view = FocusProbe()
+        view.hasResponder = true
+        let beforeConfiguration = view.isFirstResponder
+        view.configure(isEnabled: true, focusRequest: UUID(),
+                       onText: { recorder.events.append(.text($0)); return recorder.acceptsText },
+                       onKey: { recorder.events.append(.key($0)) }, destinationID: 1,
+                       extendedKeysEnabled: true, hardwareOnly: true)
+        let focusEvidence = "Physical probe: before configuration=\(beforeConfiguration), after configuration=\(view.isFirstResponder), resignations=\(view.resignAttempts), editable=\(view.isEditable), keyWindow=\(view.window?.isKeyWindow == true)"
+        let attachment = XCTAttachment(string: focusEvidence)
+        attachment.name = "physical-probe-configuration-focus"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        NSLog("%@", focusEvidence)
+        // Input-view/editability configuration can resign a previously focused native
+        // receiver. A physical press occurs only after the configured view acquires focus.
+        XCTAssertTrue(view.becomeFirstResponder())
+        XCTAssertTrue(view.isFirstResponder)
+        XCTAssertTrue(view.window?.isKeyWindow == true)
+        XCTAssertNil(view.markedTextRange)
+        XCTAssertTrue(view.keyCommands?.contains { $0.propertyList as? String == "cmd+x" } == true)
+        XCTAssertEqual(ForwardDeletePress(physicalKey: ForwardDeleteKey()).key?.keyCode, .keyboardDeleteForward)
+        return view
+    }
+
+    private final class ForwardDeleteKey: UIKey {
+        override var keyCode: UIKeyboardHIDUsage { .keyboardDeleteForward }
+        override var modifierFlags: UIKeyModifierFlags { [] }
+        override var characters: String { "\u{7f}" }
+        override var charactersIgnoringModifiers: String { "\u{7f}" }
+    }
+
+    private final class ForwardDeletePress: UIPress {
+        private let physicalKey: UIKey
+
+        // UIKey must be constructed by the main-actor test, not UIPress's
+        // nonisolated property initializer.
+        init(physicalKey: UIKey) {
+            self.physicalKey = physicalKey
+            super.init()
+        }
+
+        override var key: UIKey? { physicalKey }
     }
 
     private func makeView(_ recorder: Recorder, focusRequest: UUID = UUID()) -> RemoteKeyboardTextView {

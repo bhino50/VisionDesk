@@ -3,9 +3,7 @@ import DeskCore
 import DeskTransport
 
 extension CompanionModel {
-    var persistentHostingRequested: Bool {
-        remoteConfiguration.enabled ? !remoteConfiguration.sharingStopped : lanConfiguration.enabled
-    }
+    var persistentHostingRequested: Bool { remoteConfiguration.enabled || lanConfiguration.enabled }
     var reconnectControlAllowed: Bool {
         remoteConfiguration.enabled ? remoteConfiguration.allowControl : lanConfiguration.allowControl
     }
@@ -60,7 +58,7 @@ extension CompanionModel {
         else {
             guard allowCreation else { throw PairingKeyStoreError.unreadableItem }
             key = PairingKey.generate()
-            try saveLANKey(key)
+            do { try saveLANKey(key) } catch { throw FirstPairingSaveFailure() }
             revealPairingKey(key, for: keyReveal.firstPairing)
         }
         return HostListenerPlan(key: key, port: nil, bindHost: nil, name: name)
@@ -71,11 +69,15 @@ extension CompanionModel {
         guard !connected else { status = "Disconnect Vision Pro before showing the pairing key."; return }
         do {
             guard let key = try loadLANKey() else {
+                hidePairingKey()
                 status = "Start sharing to create the first pairing key."; return
             }
             dropCachedScreenContent()
             revealPairingKey(key, for: keyReveal.onRequest)
-        } catch { status = "Could not read saved pairing. \(error.localizedDescription)" }
+        } catch {
+            hidePairingKey()
+            status = "Could not read saved pairing. \(error.localizedDescription)"
+        }
     }
 
     /// An explicit, confirmed owner action. The old connection ends before the key changes.
@@ -91,8 +93,8 @@ extension CompanionModel {
             try deleteLANKey()
             removedOldItem = true
             adoptLANConfiguration(.disabled)
-            try saveLANKey(key)
             ownerPausedControl = false; peerPausedControl = false
+            try saveLANKey(key)
             revealPairingKey(key, for: keyReveal.firstPairing)
             status = "Pairing reset. Start sharing, then pair Vision Pro with this key."
         } catch {
@@ -111,20 +113,27 @@ extension CompanionModel {
         var remote = remoteConfiguration
         remote.enabled = false
         adoptRemoteConfiguration(remote)
+        remoteFeedback = nil
         ownerPausedControl = lanConfiguration.ownerPaused
         peerPausedControl = lanConfiguration.peerPaused
         start()
     }
 
     func startSavedHosting() {
+        if remoteConfiguration.enabled && remoteConfiguration.sharingPaused {
+            manuallyStopped = true
+            status = "Sharing stopped. Choose Start Sharing to resume remote access."
+            return
+        }
         if remoteConfiguration.enabled { startConfiguredRemoteAccess() }
         else if lanConfiguration.enabled { start(allowControl: lanConfiguration.allowControl, resetControlPause: false) }
     }
 
     /// True only while the key-backed reconnect listener exists. An unstarted connection or
     /// a teardown cannot promise persistence to the headset.
-    func headsetStatus(_ value: String) -> DeskMessage {
+    func headsetStatus(_ value: String, stopRequestID: String? = nil) -> DeskMessage {
         DeskMessage(kind: "status", status: value, controlEnabled: controlEnabled,
-                    keepsPairing: listenerKeepsPairing ? true : nil)
+                    keepsPairing: listenerKeepsPairing ? true : nil, testMode: testMode,
+                    stopRequestID: stopRequestID)
     }
 }

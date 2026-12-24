@@ -6,7 +6,7 @@ import SwiftUI
 struct RemoteAccessPanel: View {
     @ObservedObject var model: CompanionModel
     @State private var address = ""
-    @State private var allowControl = true
+    @State private var allowControl = false
     @State private var keepAwake = true
     @State private var confirmingForget = false
 
@@ -24,6 +24,10 @@ struct RemoteAccessPanel: View {
                 // Once remote access is on, both apply the moment they change.
                 Toggle("Allow the paired headset to control this Mac",
                        isOn: preference(\.allowControl, before: $allowControl, apply: model.setRemoteControlAllowed))
+                if remote.enabled && remote.allowControl && remote.ownerPaused && !model.connected {
+                    Text("Mac control is paused until you choose Enable Mac Control on this Mac while connected.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Toggle("Keep this Mac awake while sharing",
                        isOn: preference(\.keepAwake, before: $keepAwake, apply: model.setRemoteKeepAwake))
                 actions
@@ -39,10 +43,10 @@ struct RemoteAccessPanel: View {
             }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
         }
         .confirmationDialog(remote.enabled ? "Turn off remote access and forget the pairing key?" : "Forget saved VPN pairing?", isPresented: $confirmingForget) {
-            Button("Disable & Forget", role: .destructive) { model.disableRemoteAccess() }
+            Button(remote.enabled ? "Disable & Forget" : "Forget VPN Pairing", role: .destructive) { model.disableRemoteAccess() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(model.connected
+            Text(remote.enabled && model.connected
                  ? "The connected headset disconnects now. To use remote access again, pair Vision Pro with a new key."
                  : "To use remote access again, pair Vision Pro with a new key.")
         }
@@ -55,24 +59,33 @@ struct RemoteAccessPanel: View {
         HStack {
             if remote.enabled {
                 Button("Save Address", action: applyAddress).disabled(!addressEdited)
-                Button("Show Pairing Key") { model.showRemotePairingKey() }
-                    .disabled(model.connected)
-                    .help(model.connected ? "The connected headset already has the key." : "Shows the key for a minute.")
+                if model.pairingKey.isEmpty {
+                    Button("Show Pairing Key") { model.showRemotePairingKey() }
+                        .disabled(model.connected)
+                        .help(model.connected ? "The connected headset already has the key." : "Shows the key for a minute.")
+                } else {
+                    Button("Hide Key", action: model.hidePairingKey)
+                }
                 Button("Disable & Forget…", role: .destructive) { confirmingForget = true }
             } else {
                 Button("Enable Remote Access", action: applyAddress).buttonStyle(.borderedProminent)
-                if model.remoteFeedback?.tone == .problem {
-                    Button("Reset VPN Pairing…", role: .destructive) { confirmingForget = true }
+                    .disabled(remote.forgetPending)
+                if remote.forgetPending || !remote.address.isEmpty || model.remoteFeedback?.tone == .problem {
+                    Button("Forget VPN Pairing…", role: .destructive) { confirmingForget = true }
                 }
             }
         }
     }
 
     @ViewBuilder private var feedback: some View {
-        if let feedback = model.remoteFeedback, !isSettled(feedback.fix) {
+        if remote.forgetPending && model.remoteFeedback == nil {
+            Label(CompanionModel.retryForget, systemImage: "exclamationmark.triangle")
+                .font(.callout).fixedSize(horizontal: false, vertical: true)
+        } else if let feedback = model.remoteFeedback, !isSettled(feedback.fix) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: feedback.tone == .problem ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                    .foregroundStyle(feedback.tone == .problem ? Color.yellow : Color.green)
+                    .foregroundStyle(feedback.tone == .problem ? Color.orange : Color.green)
+                    .accessibilityHidden(true)
                 Text(feedback.message).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 if let fix = feedback.fix { fixButton(fix) }
@@ -123,8 +136,9 @@ struct RemoteAccessPanel: View {
 
     private func syncFields() {
         guard !remote.enabled else { address = displayAddress(remote.address); return }
-        address = model.suggestedRemoteAddress ?? ""
-        allowControl = true
+        // A temporarily inactive VPN retains its chosen route and view-only policy.
+        address = remote.address.isEmpty ? (model.suggestedRemoteAddress ?? "") : displayAddress(remote.address)
+        allowControl = remote.allowControl
         keepAwake = remote.keepAwake
     }
 }
@@ -132,16 +146,22 @@ struct RemoteAccessPanel: View {
 /// The remembered key while the owner has asked to see it: everything Vision Pro needs to add this
 /// Mac, and how long until the key hides again.
 struct RemotePairingCard: View {
-    let address: String
+    let address: String?
     let key: String
     let hidesAt: Date?
     let hide: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("On Vision Pro, open VisionDesk and add this Mac:").font(.callout.weight(.semibold))
-            LabeledContent("Address") { Text(address).font(.body.monospaced()).textSelection(.enabled) }
-            LabeledContent("Pairing key") { Text(key).font(.system(.title3, design: .monospaced)).textSelection(.enabled) }
+            Text(address == nil ? "Choose this Mac in Nearby Macs on Vision Pro." : "Choose Connect by Address on Vision Pro.")
+                .font(.callout.weight(.semibold))
+            if let address {
+                LabeledContent("Address") { Text(address).font(.body.monospaced()).textSelection(.enabled) }
+            }
+            LabeledContent("Pairing key") {
+                Text(key).font(.system(.title3, design: .monospaced)).textSelection(.enabled)
+                    .speechSpellsOutCharacters()
+            }
             HStack {
                 if let hidesAt {
                     TimelineView(.periodic(from: .now, by: 1)) { context in

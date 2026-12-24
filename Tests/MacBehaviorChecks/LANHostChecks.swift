@@ -11,7 +11,7 @@ func runLANHostChecks(_ runner: CheckRunner) async {
     func host(_ storage: RemoteStorageRecorder, configuration: LANHostConfiguration = .disabled,
               save: @escaping (LANHostConfiguration) -> Void = { _ in }) -> CompanionModel {
         CompanionModel(lanConfiguration: configuration, loadLANKey: storage.load, saveLANKey: storage.save, deleteLANKey: storage.delete,
-                       saveLANConfiguration: save, saveRemoteConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned },
+                       saveLANConfiguration: save, contentProvider: { throw CheckError.preparationAbandoned },
                        inventory: { [syntheticDisplay(1)] }, liveSession: { available },
                        keepAwake: KeepAwakeRecorder().hold, screenCaptureAccess: { true },
                        controlAccess: controlAccess(true), keyReveal: PairingKeyReveal(onRequest: 0.05, firstPairing: 0.05))
@@ -124,7 +124,6 @@ func runLANHostChecks(_ runner: CheckRunner) async {
         let model = CompanionModel(loadLANKey: { loads += 1; throw PairingKeyStoreError.untrustedItemPolicy },
                                    saveLANKey: { _ in mutations += 1 }, deleteLANKey: { mutations += 1 },
                                    saveLANConfiguration: { _ in },
-                                   saveRemoteConfiguration: { _ in },
                                    contentProvider: { runner.expect(false, "rejected credentials must not capture"); throw CheckError.preparationAbandoned },
                                    inventory: { [syntheticDisplay(1)] }, liveSession: { available })
         model.start()
@@ -134,16 +133,32 @@ func runLANHostChecks(_ runner: CheckRunner) async {
         model.stop()
     }
 
+    await runner.check("A first pairing key that cannot be saved never asks to repair a pairing that does not exist") {
+        var preparations = 0
+        let model = CompanionModel(loadLANKey: { nil },
+                                   saveLANKey: { _ in throw PairingKeyStoreError.accessDenied(errSecInteractionNotAllowed) },
+                                   saveLANConfiguration: { _ in },
+                                   contentProvider: { preparations += 1; throw CheckError.preparationAbandoned },
+                                   inventory: { [syntheticDisplay(1)] }, liveSession: { available })
+        model.start()
+        runner.expect(!model.restartPending && !model.busy && !model.sharing, "nothing retries without a key")
+        runner.expect(model.status.contains("Unlock Keychain") && !model.status.contains("repair"), "the status says what to do, got: \(model.status)")
+        runner.expect(model.pairingKey.isEmpty && preparations == 0, "an unsaved key is never shown or used")
+        model.stop()
+    }
+
     await runner.check("Confirmed reset deletes before saving and reports replacement failure honestly") {
         var operations: [String] = []
         let model = CompanionModel(loadLANKey: { throw PairingKeyStoreError.untrustedItemPolicy },
                                    saveLANKey: { _ in operations.append("save"); throw PairingKeyStoreError.accessDenied(errSecAuthFailed) },
                                    deleteLANKey: { operations.append("delete") }, saveLANConfiguration: { _ in },
-                                   saveRemoteConfiguration: { _ in },
                                    contentProvider: { throw CheckError.preparationAbandoned })
+        model.ownerPausedControl = true
+        model.peerPausedControl = true
         model.resetLANPairing()
         runner.expectEqual(operations, ["delete", "save"], "only confirmed reset bypasses the unusable old item by deleting first")
         runner.expect(!model.sharing && !model.restartPending && model.pairingKey.isEmpty, "no unsafe sharing or reveal after replacement fails")
+        runner.expect(!model.ownerPausedControl && !model.peerPausedControl, "in-memory pause flags stay aligned with the reset configuration")
         runner.expect(model.status.contains("Old pairing removed"), "the old credential is not claimed to survive deletion")
         model.stop()
     }
@@ -152,7 +167,7 @@ func runLANHostChecks(_ runner: CheckRunner) async {
         var saves = 0
         let model = CompanionModel(loadLANKey: { PairingKey.generate() }, saveLANKey: { _ in saves += 1 },
                                    deleteLANKey: { throw PairingKeyStoreError.accessDenied(errSecAuthFailed) },
-                                   saveLANConfiguration: { _ in }, saveRemoteConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
+                                   saveLANConfiguration: { _ in }, contentProvider: { throw CheckError.preparationAbandoned })
         model.resetLANPairing()
         runner.expect(saves == 0 && model.pairingKey.isEmpty && !model.sharing, "delete refusal cannot rotate or reveal a replacement")
         runner.expect(model.status.contains("old item was kept"), "failure reports preservation")

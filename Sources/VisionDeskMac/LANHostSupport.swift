@@ -26,6 +26,10 @@ enum LANHostKeychain {
     static func delete() throws { try PairingKeyStore().delete(account: account) }
 }
 
+/// The first pairing key could not be stored. An automatic retry never creates a key, so it
+/// would only report a pairing that needs repair when none was ever saved.
+struct FirstPairingSaveFailure: Error {}
+
 /// Listener settings used by the actual server start and by isolated behavior checks.
 struct HostListenerPlan {
     let key: PairingKey

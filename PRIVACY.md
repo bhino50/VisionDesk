@@ -4,7 +4,15 @@
 
 The Mac companion captures the attached displays or optional extra desktops selected by the app's sharing flow. Live screen pixels, display names and geometry, pointer positions, and requested keyboard input are exchanged with the paired headset. Every shared display may show sensitive information present on that display, including other applications and notifications. Start sharing only the desktop content you intend the paired headset to see.
 
-VisionDesk implements no cloud account, analytics uploader, advertising SDK, relay service, automatic screen archive, or clipboard synchronization. The app does not read a credential store to populate login forms. Screen capture and Mac input use the operating system's Screen Recording and Accessibility permissions.
+VisionDesk implements no cloud account, analytics uploader, advertising SDK, relay service, or automatic screen archive. The app does not read a credential store to populate login forms. Screen capture and Mac input use the operating system's Screen Recording and Accessibility permissions.
+
+### Clipboard
+
+Clipboard access is off by default. After the Mac owner enables **Allow clipboard copy & paste with Vision Pro**, the headset can ask for the Mac's current text or send its own. Each copy is a separate request that you start, needs active Mac control, is limited to 64 KB of text, and travels over the same encrypted connection. VisionDesk does not watch either clipboard, keep a clipboard history, or copy images and files.
+
+### Saved workspaces
+
+Workspaces saved on Vision Pro store the Mac's nearby name or address, the workspace name, display names and sizes, window sizes, and view options. They contain no screen images, pairing keys, or control permission, and VisionDesk does not send them anywhere.
 
 ## Pairing and control
 

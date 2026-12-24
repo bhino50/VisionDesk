@@ -16,7 +16,8 @@ protocol BonjourBrowsing: AnyObject {
 private final class SystemBonjourBrowser: BonjourBrowsing {
     private let browser: NWBrowser
     private let inbox = BonjourResultInbox<Set<NWBrowser.Result>>()
-    private var deliveryTimer: Timer?
+    private let timerCancel = CancelSlot()
+    private let browserCancel = CancelSlot()
     private let queue = DispatchQueue(label: "VisionDesk.Bonjour", qos: .utility)
 
     init() {
@@ -29,30 +30,40 @@ private final class SystemBonjourBrowser: BonjourBrowsing {
                onResults: @escaping @Sendable (BonjourResults<Set<NWBrowser.Result>>) -> Void) {
         let inbox = self.inbox
         let browser = self.browser
-        browser.stateUpdateHandler = { state in
+        let browserCancel = self.browserCancel
+        browser.stateUpdateHandler = { [weak browser, weak browserCancel] state in
             DispatchQueue.main.async { onState(state) }
+            if state == .ready, let browser {
+                let latest = browser.browseResults
+                if !inbox.offer(count: latest.count, snapshot: { latest }) { browserCancel?.cancel() }
+            }
         }
-        browser.browseResultsChangedHandler = { results, _ in
+        browser.browseResultsChangedHandler = { [weak browserCancel] results, _ in
             // Count is constant-time. Never copy, traverse or sort an oversized snapshot.
-            if !inbox.offer(count: results.count, snapshot: { results }) { browser.cancel() }
+            if !inbox.offer(count: results.count, snapshot: { results }) { browserCancel?.cancel() }
         }
         // One latest bounded snapshot, pulled at most twice per second. Advertisement churn
         // cannot enqueue a task for every update or accumulate work while the main actor is busy.
-        let timer = Timer(timeInterval: 0.5, repeats: true) { _ in
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500))
+        timer.setEventHandler {
             if let update = inbox.take() { onResults(update) }
         }
-        deliveryTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
+        timerCancel.cancel()
+        timerCancel.replace { timer.cancel() }
+        timer.resume()
+        browserCancel.replace { browser.cancel() }
         browser.start(queue: queue)
     }
 
+    deinit { inbox.close(); timerCancel.cancel(); browserCancel.cancel() }
+
     func cancel() {
-        deliveryTimer?.invalidate()
-        deliveryTimer = nil
         inbox.close()
+        timerCancel.cancel()
         browser.stateUpdateHandler = nil
         browser.browseResultsChangedHandler = nil
-        browser.cancel()
+        browserCancel.cancel()
     }
 }
 
@@ -108,6 +119,7 @@ public final class DeskBrowser: ObservableObject {
     static let stoppedStatus = "Discovery stopped."
     static let searchingStatus = "Looking for Macs ready to pair."
     static let waitingStatus = "Waiting for access to the local network."
+    static let offlineStatus = "Waiting for a local network. Connect both devices to the same network. Discovery will resume automatically."
     static let restartingStatus = "Discovery was interrupted. Searching again shortly."
     static let failedStatus = "Could not discover Macs. Check Local Network access and try again."
     static let unsupportedStatus = "Discovery entered an unsupported state."
@@ -170,8 +182,14 @@ public final class DeskBrowser: ObservableObject {
         switch state {
         case .ready:
             status = Self.searchingStatus
-        case .waiting:
-            status = Self.waitingStatus
+        case .waiting(let error):
+            // Stale results would hide the recovery prompt behind an unusable Mac list.
+            if !results.isEmpty { results = [] }
+            guard self.generation == generation else { return }
+            status = ListenerProblem(error) == .localNetworkDenied ? Self.waitingStatus : Self.offlineStatus
+        case .failed(.dns(ListenerProblem.dnsPolicyDenied)):
+            // Retrying on a timer cannot repair a denied permission. Show Search Again now.
+            end(with: Self.failedStatus)
         case .failed:
             recover()
         case .setup, .cancelled:
@@ -188,6 +206,7 @@ public final class DeskBrowser: ObservableObject {
             end(with: Self.overflowStatus)
             return
         }
+        guard status == Self.searchingStatus else { return }
         let sorted = found.filter {
             if case .service = $0.endpoint { return true }
             return false

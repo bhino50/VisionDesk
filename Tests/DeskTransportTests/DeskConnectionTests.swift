@@ -552,9 +552,9 @@ final class DeskConnectionTests: XCTestCase {
         }
     }
 
-    private func connectedRawPair(frameTimeout: TimeInterval = 10) async throws -> (DeskServer, NWConnection, DeskConnection) {
+    private func connectedRawPair(frameTimeout: TimeInterval = 10, idleTimeout: TimeInterval = 10) async throws -> (DeskServer, NWConnection, DeskConnection) {
         let key = PairingKey.generate()
-        let server = DeskServer(handshakeTimeout: 10, frameTimeout: frameTimeout)
+        let server = DeskServer(handshakeTimeout: 10, frameTimeout: frameTimeout, idleTimeout: idleTimeout)
         var host: DeskConnection?
         server.onConnection = { host = $0 }
         try server.startLoopback(key: key)
@@ -611,7 +611,7 @@ final class DeskConnectionTests: XCTestCase {
         let (server, raw, host) = try await connectedRawPair()
         defer { raw.cancel(); server.stop() }
         let collector = BodyCollector()
-        collect(from: raw, into: collector)
+        Self.collect(from: raw, into: collector)
         let video = DeskMessage(kind: "video", displayID: 1, video: EncodedVideoFrame(
             width: 640, height: 480, sequence: 1, isKeyframe: true,
             payload: Data([0, 0, 0, 1, 0x65]), sps: Data([0x67, 0x64]), pps: Data([0x68, 0xEE])))
@@ -652,12 +652,125 @@ final class DeskConnectionTests: XCTestCase {
         XCTAssertTrue(host.isUsingBinaryWireFormat)
     }
 
+    func testAppsCatalogOverflowReturnsFalseWithoutDisconnecting() async throws {
+        let (server, client, host) = try await connectedPair(clientPendingLimit: 128 * 1_024)
+        defer { client.cancel(); server.stop() }
+        var received: [DeskMessage] = []
+        var disconnected = false
+        host.onMessage = { received.append($0) }
+        client.onState = { if case .disconnected = $0 { disconnected = true } }
+        let frame = DeskMessage(kind: "frame", displayID: 1, jpeg: Data(repeating: 0x0F, count: 40_000))
+        let apps = DeskMessage(kind: "apps", dockApps: (0..<4).map {
+            DockAppInfo(id: "app-\($0)", name: "App \($0)", iconPNG: Data(repeating: 0x11, count: 16 * 1_024))
+        })
+        XCTAssertTrue(client.send(frame))
+        // ~87.6 KiB base64 JSON exceeds the ~77.7 KiB remaining behind the pending frame,
+        // without disconnecting or incrementing the video drop counter.
+        XCTAssertFalse(client.send(apps))
+        XCTAssertFalse(disconnected)
+        XCTAssertEqual(client.droppedFrameCount, 0)
+        try await waitUntil { received.count == 1 && client.pendingBytes == 0 }
+        XCTAssertTrue(client.send(apps))
+        try await waitUntil { received.count == 2 && client.pendingBytes == 0 }
+        XCTAssertEqual(received.map(\.kind), ["frame", "apps"])
+        XCTAssertFalse(disconnected)
+    }
+
+    func testClipboardOverflowReturnsFalseWithoutDisconnecting() async throws {
+        let (server, client, host) = try await connectedPair(clientPendingLimit: 128 * 1_024)
+        defer { client.cancel(); server.stop() }
+        var received: [DeskMessage] = []
+        var disconnected = false
+        host.onMessage = { received.append($0) }
+        client.onState = { if case .disconnected = $0 { disconnected = true } }
+        // Line breaks double in JSON, so this fits the clipboard limit but not the busy queue.
+        let text = String(repeating: "\n", count: DeskMessage.maximumClipboardBytes)
+        XCTAssertTrue(client.send(DeskMessage(kind: "frame", displayID: 1, jpeg: Data(repeating: 0x0F, count: 40_000))))
+        XCTAssertFalse(client.send(DeskMessage(kind: "clipboard", clipboardText: text)))
+        XCTAssertFalse(disconnected)
+        try await waitUntil { received.count == 1 && client.pendingBytes == 0 }
+        XCTAssertTrue(client.send(DeskMessage(kind: "clipboard", clipboardText: "short")))
+        try await waitUntil { received.count == 2 }
+        XCTAssertEqual(received.last?.clipboardText, "short")
+        XCTAssertFalse(disconnected)
+    }
+
+    func testAppCapabilitiesReplyInOnMessageSuppressesDuplicateBareAck() async throws {
+        let (server, raw, host) = try await connectedRawPair()
+        defer { raw.cancel(); server.stop() }
+        let collector = BodyCollector()
+        Self.collect(from: raw, into: collector)
+        host.onMessage = { [weak host] message in
+            guard message.kind == "capabilities" else { return }
+            host?.send(DeskMessage(kind: "capabilities", videoCodec: DeskMessage.supportedVideoCodec,
+                                   dockLauncher: true))
+        }
+        let advertisement = try FrameCodec.encode(DeskMessage(
+            kind: "capabilities", videoCodec: DeskMessage.supportedVideoCodec,
+            wireFormat: DeskMessage.binaryWireFormat))
+        raw.send(content: advertisement, completion: .contentProcessed { _ in })
+        try await waitUntil { host.isUsingBinaryWireFormat && collector.bodies.count == 1 }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(collector.bodies.count, 1, "Fallback bare ack must not duplicate an app capabilities reply")
+        let reply = try FrameCodec.decode(collector.bodies[0], expectedLength: collector.bodies[0].count)
+        XCTAssertEqual(reply.kind, "capabilities")
+        XCTAssertEqual(reply.dockLauncher, true)
+        XCTAssertEqual(reply.wireFormat, DeskMessage.binaryWireFormat)
+    }
+
     func testBinaryScreenContentBeforeNegotiationClosesTheConnection() async throws {
         let video = DeskMessage(kind: "video", displayID: 1, video: EncodedVideoFrame(
             width: 640, height: 480, sequence: 1, isKeyframe: true,
             payload: Data([0, 0, 0, 1, 0x65]), sps: Data([0x67, 0x64]), pps: Data([0x68, 0xEE])))
         let reason = try await rejectionReason(for: try FrameCodec.encodeBinary(video))
         XCTAssertEqual(reason, "Invalid message.", "a body in a format this side never offered is not a message")
+    }
+
+    func testLargeBinaryVideoFrameDeliversOverNegotiatedWireAndIdleDeadlineFires() async throws {
+        XCTAssertEqual(SecureParameters.make(key: PairingKey.generate()).serviceClass, .interactiveVideo)
+        XCTAssertFalse(FrameCodec.isBinaryBody(Data("{}".utf8)))
+
+        let (server, raw, host) = try await connectedRawPair(idleTimeout: 0.3)
+        defer { raw.cancel(); server.stop() }
+        let collector = BodyCollector()
+        Self.collect(from: raw, into: collector)
+        var received: [DeskMessage] = []
+        var disconnectReason: String?
+        host.onMessage = { message in
+            if message.kind == "video" { received.append(message) }
+        }
+        host.onState = { state in
+            if case let .disconnected(reason) = state { disconnectReason = reason }
+        }
+
+        let advertisement = try FrameCodec.encode(DeskMessage(
+            kind: "capabilities", videoCodec: DeskMessage.supportedVideoCodec,
+            wireFormat: DeskMessage.binaryWireFormat))
+        raw.send(content: advertisement, completion: .contentProcessed { _ in })
+        try await waitUntil { host.isUsingBinaryWireFormat && collector.bodies.count == 1 }
+
+        // Deliver multiple >4096-byte binary frames across more than one idle interval to verify
+        // both the inline binary decode path and that the reused idle deadline extends on traffic.
+        var expected: [DeskMessage] = []
+        for sequence in UInt64(1)...6 {
+            let video = keyframe(2, payloadBytes: 12_288, sequence: sequence)
+            let wire = try FrameCodec.encodeBinary(video)
+            let body = Data(wire.dropFirst(FrameCodec.headerLength))
+            XCTAssertGreaterThan(body.count, 4_096)
+            XCTAssertTrue(FrameCodec.isBinaryBody(body))
+            expected.append(video)
+            raw.send(content: wire, completion: .contentProcessed { _ in })
+            try await waitUntil { received.count == Int(sequence) }
+            if sequence < 6 {
+                try await Task.sleep(nanoseconds: 75_000_000)
+            }
+        }
+        XCTAssertEqual(received, expected)
+        XCTAssertNil(disconnectReason, "Ongoing binary frames must keep the reused idle deadline from firing.")
+
+        // Once traffic stops, the idle deadline must still close the session.
+        try await waitUntil(timeout: 3) { disconnectReason != nil }
+        XCTAssertEqual(disconnectReason, "The other device stopped responding. Reconnect and try again.")
     }
 
     /// Reassembles length-prefixed bodies from the raw peer so a test can inspect the actual wire
@@ -679,12 +792,12 @@ final class DeskConnectionTests: XCTestCase {
         }
     }
 
-    private func collect(from raw: NWConnection, into collector: BodyCollector) {
-        raw.receive(minimumIncompleteLength: 1, maximumLength: FrameCodec.maximumPayloadLength) { [weak self] data, _, complete, error in
+    private static func collect(from raw: NWConnection, into collector: BodyCollector) {
+        raw.receive(minimumIncompleteLength: 1, maximumLength: FrameCodec.maximumPayloadLength) { data, _, complete, error in
             MainActor.assumeIsolated {
                 if let data, !data.isEmpty { collector.append(data) }
                 guard error == nil, !complete else { return }
-                self?.collect(from: raw, into: collector)
+                Self.collect(from: raw, into: collector)
             }
         }
     }

@@ -12,7 +12,7 @@ let package = Package(
     ],
     targets: [
         .target(name: "DeskCore"),
-        .target(name: "DeskTransport", dependencies: ["DeskCore"]),
+        .target(name: "DeskTransport", dependencies: ["DeskCore"], exclude: ["PrivacyInfo.xcprivacy"]),
         .target(name: "VirtualDisplayBridge", publicHeadersPath: "include",
                 cSettings: [.unsafeFlags(["-fobjc-arc", "-fobjc-arc-exceptions"])],
                 linkerSettings: [.linkedFramework("Foundation"), .linkedFramework("CoreGraphics")]),

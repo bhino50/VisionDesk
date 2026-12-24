@@ -92,7 +92,8 @@ func runPreviewPacingChecks(_ runner: CheckRunner) async {
         runner.expectEqual(count.value, 2, "the unencodable frame is tried once, not on every idle callback")
         runner.expectEqual(labels(log), ["w16"], "nothing is sent for it")
         pipeline.idle(at: start + repeatInterval + justAfter, interval: noHeadset)
-        runner.expectEqual(labels(log), ["w16", "w16"], "the last good picture keeps the headset's freshness window open")
+        runner.expectEqual(labels(log), ["w16"], "an older picture cannot keep input fresh after a failed change")
+        runner.expect(pipeline.latestJPEG == nil, "the previous image is ineligible for reconnect")
         pipeline.frame(f18, at: start + repeatInterval + 0.1, interval: noHeadset)
         runner.expect(pipeline.hasPendingFrame, "a new change is held back again")
         pipeline.discardPending()
@@ -111,6 +112,58 @@ func runPreviewPacingChecks(_ runner: CheckRunner) async {
         pipeline.idle(at: start + noHeadset + justAfter, interval: noHeadset)
         runner.expectEqual(log.entries.map { jpegWidth($0.jpeg) }, [64, 96], "the JPEG sent once the screen goes still is the newest frame")
         runner.expectEqual(pipeline.latestJPEG.flatMap(jpegWidth), 96, "and it is what idle repeats and the next attach send")
+    }
+
+    await runner.check("Early-jitter 12 fps fallback callbacks are not dropped when SCK already paces the stream") {
+        let log = FrameLog()
+        let count = EncodeCount()
+        let pipeline = labeledPipeline(log: log, count: count)
+        let interval = DisplayCapture.effectivePreviewInterval(
+            isDeliveringVideo: false, isHeadsetAttached: true, isVideoCapture: true,
+            configuredRate: DisplayCapture.legacyFrameRate
+        )
+        let jitteredStep = (1.0 / Double(DisplayCapture.legacyFrameRate)) - 0.0005
+        for (index, buffer) in [f16, f17, f18, f19].enumerated() {
+            pipeline.frame(buffer, at: start + Double(index) * jitteredStep, interval: interval)
+        }
+        runner.expectEqual(labels(log), ["w16", "w17", "w18", "w19"], "every jittered frame delivers instead of halving to ~6 fps")
+        runner.expectEqual(count.value, 4, "no frame is dropped on sub-millisecond jitter")
+        runner.expect(!pipeline.hasPendingFrame, "no frame stays parked behind a duplicate gate")
+    }
+
+    await runner.check("Active video delivery pauses JPEG encoding and resumes cleanly on flush") {
+        let streaming = DisplayCapture.previewInterval(isDeliveringVideo: true, isHeadsetAttached: true, isVideoCapture: true)
+        runner.expectEqual(streaming, .infinity, "active video delivery returns an infinite JPEG interval")
+        runner.expectEqual(
+            DisplayCapture.effectivePreviewInterval(isDeliveringVideo: true, isHeadsetAttached: true, isVideoCapture: true, configuredRate: 90),
+            .infinity, "effective preview interval stays paused while delivering video"
+        )
+
+        let log = FrameLog()
+        let count = EncodeCount()
+        let pipeline = labeledPipeline(log: log, count: count)
+        pipeline.frame(f16, at: start, interval: streaming)
+        pipeline.idle(at: start + repeatInterval + justAfter, interval: streaming)
+        runner.expectEqual(count.value, 0, "no JPEG is encoded while streaming even before the first delivery")
+        runner.expect(log.entries.isEmpty, "nothing is delivered while paused")
+        runner.expect(!pipeline.hasPendingFrame, "paused delivery does not retain a pending preview frame")
+
+        pipeline.frame(f16, at: start + 1, interval: noHeadset)
+        pipeline.frame(f17, at: start + 1 + 0.2, interval: noHeadset)
+        runner.expect(pipeline.hasPendingFrame, "a frame held back outside streaming stays pending")
+        pipeline.frame(f18, at: start + 2, interval: streaming)
+        pipeline.idle(at: start + 10, interval: streaming)
+        runner.expectEqual(count.value, 1, "entering streaming suppresses further encodes and held-frame flushes")
+        runner.expectEqual(labels(log), ["w16"], "the existing cached JPEG is neither replaced nor repeated while paused")
+        runner.expect(pipeline.latestJPEG != nil, "pausing preserves the cached JPEG instead of invalidating it")
+
+        pipeline.frame(f19, at: start + 10.01, interval: 0)
+        runner.expectEqual(count.value, 2, "flushing on detach or fallback immediately encodes the newest frame")
+        runner.expectEqual(labels(log), ["w16", "w19"], "the flushed frame replaces the old cached image")
+        runner.expect(!pipeline.hasPendingFrame, "flushing clears any earlier held-back frame")
+
+        pipeline.idle(at: start + 20, interval: streaming)
+        runner.expectEqual(labels(log), ["w16", "w19"], "idle repeats remain suppressed when paused with a cached JPEG")
     }
 }
 

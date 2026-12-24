@@ -42,6 +42,17 @@ and executes the same native suite using the toolchain pinned in the workflow.
 
 For the companion, `VISION_DESK_SIGNING_IDENTITY=- ./script/build_and_run.sh --build-only` prepares an ad-hoc development build without launching it. For repeated local use, set `VISION_DESK_SIGNING_IDENTITY` to an existing stable identity using your local secure configuration. Never commit that configuration. Changing application signing identity or bundle identifier can require fresh Screen Recording, Accessibility, or Keychain access.
 
+Local builds use the neutral `org.visiondesk` identity by default. To keep the permissions
+and pairings of a companion you already installed under another identity, put one value in
+each of these files. The `config/` folder is ignored by Git and never enters a release:
+
+| File | Value |
+| --- | --- |
+| `config/mac-bundle-id.txt` | Bundle identifier of your installed companion |
+| `config/mac-pairing-service.txt` | Keychain service name that holds its pairing |
+
+`VISION_DESK_MAC_BUNDLE_ID` overrides the first file for a single build.
+
 On a first build the app is `dist/VisionDeskMac.app`; open it with:
 
 ```sh

@@ -17,9 +17,9 @@ import Foundation
 /// and answers with what to do, which is what lets every rule below be tested
 /// without sleeping, without a clock and without a live connection.
 struct InputCoalescer {
-    /// Minimum spacing between sends once a gesture is under way: 60 Hz. The first
+    /// Minimum spacing between sends once a gesture is under way: 120 Hz. The first
     /// send of a gesture is exempt, so beginning to point is never delayed.
-    static let interval: TimeInterval = 1.0 / 60.0
+    static let interval: TimeInterval = 1.0 / 120.0
     /// The bound one scroll message carries, matched to what the model has always
     /// put on the wire so coalescing cannot widen it.
     static let scrollLimit: Double = 500
@@ -28,7 +28,7 @@ struct InputCoalescer {
     /// limit, and a long flick would otherwise either overflow to infinity or leave
     /// the Mac draining a backlog of scroll for whole seconds after the hand
     /// stopped. At `scrollLimit` per message and one message per `interval`, this
-    /// budget drains in four flushes — about 67 ms — so what is owed is always
+    /// budget drains in four flushes — about 33 ms — so what is owed is always
     /// something the user can still recognize as the gesture they just made.
     static let scrollBudget: Double = 2_000
     /// Under this, an accumulated scroll is numerically meaningless. It stays
@@ -105,6 +105,13 @@ struct InputCoalescer {
         pendingScroll = nil
     }
 
+    /// Drops held-back input and deduplication history for one display that can no longer accept it.
+    mutating func discard(displayID: UInt32) {
+        if pendingMove?.displayID == displayID { pendingMove = nil }
+        if pendingScroll?.displayID == displayID { pendingScroll = nil }
+        if lastReleased?.displayID == displayID { lastReleased = nil }
+    }
+
     mutating func offer(move point: CGPoint, displayID: UInt32, now: TimeInterval) -> Schedule {
         let move = Move(displayID: displayID, point: point)
         if move == lastReleased, pendingMove == nil { return .idle }
@@ -165,7 +172,7 @@ struct InputCoalescer {
         return Batch(move: move, scroll: scroll, next: hasPendingInput ? .after(Self.interval) : .idle)
     }
 
-    /// `.now` while the 60 Hz budget allows another send — including the first
+    /// `.now` while the 120 Hz budget allows another send — including the first
     /// send of a gesture — and otherwise the wait still owed.
     private func schedule(at now: TimeInterval) -> Schedule {
         guard let lastSend, now.isFinite else { return .now }
